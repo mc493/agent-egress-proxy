@@ -1,0 +1,46 @@
+{
+  "allow": [
+    {
+      "origin": "https://api.github.com",
+      "methods": ["GET", "HEAD"],
+      "path_prefixes": ["/repos/", "/orgs/"],
+      "credential": {
+        "header": "Authorization",
+        "placeholder": "Bearer placeholder-github-token",
+        "secret_env": "GITHUB_TOKEN",
+        "prefix": "Bearer "
+      }
+    },
+    {
+      "origin": "https://api.openai.com",
+      "methods": ["POST"],
+      "path_prefixes": ["/v1/responses", "/v1/chat/completions"],
+      "credential": {
+        "header": "Authorization",
+        "placeholder": "Bearer placeholder-openai-key",
+        "secret_env": "OPENAI_API_KEY",
+        "prefix": "Bearer "
+      }
+    },
+    {
+      "origin": "https://api.anthropic.com",
+      "methods": ["POST"],
+      "path_prefixes": ["/v1/messages"],
+      "credential": {
+        "header": "x-api-key",
+        "placeholder": "placeholder-anthropic-key",
+        "secret_env": "ANTHROPIC_API_KEY",
+        "prefix": ""
+      }
+    }
+  ],
+  "guest_env": {
+    "GITHUB_TOKEN": "placeholder-github-token",
+    "OPENAI_API_KEY": "placeholder-openai-key",
+    "ANTHROPIC_API_KEY": "placeholder-anthropic-key"
+  },
+  "strip_env": [
+    "NPM_TOKEN",
+    "PYPI_API_TOKEN"
+  ]
+}

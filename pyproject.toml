@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-egress-proxy"
+version = "0.1.0"
+description = "Default-deny HTTP/HTTPS egress proxy with host-side credential injection, anti-redirect credential protection, and SSRF hardening for sandboxed AI agents"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "mc493" },
+]
+keywords = [
+    "ai-agents",
+    "security",
+    "egress-proxy",
+    "sandbox",
+    "ssrf",
+    "credential-injection",
+    "zero-trust",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: Proxy Servers",
+    "Topic :: Security",
+]
+dependencies = [
+    "httpx>=0.27,<1.0",
+    "cryptography>=41.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+agent-egress-proxy = "agent_egress_proxy.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/mc493/mc493-agent-egress-proxy"
+Repository = "https://github.com/mc493/mc493-agent-egress-proxy"
+Issues = "https://github.com/mc493/mc493-agent-egress-proxy/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -v"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "S"]
+ignore = ["S101", "S105", "S106", "S603"]

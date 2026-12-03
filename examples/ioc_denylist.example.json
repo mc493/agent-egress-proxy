@@ -1,0 +1,11 @@
+{
+  "blocked_hosts": [
+    "exfil.example.invalid"
+  ],
+  "blocked_url_prefixes": [
+    "https://api.github.com/repos/internal-restricted/"
+  ],
+  "blocked_user_agents": [
+    "unauthorized-exfil-client"
+  ]
+}

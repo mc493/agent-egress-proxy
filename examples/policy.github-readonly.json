@@ -1,0 +1,18 @@
+{
+  "allow": [
+    {
+      "origin": "https://api.github.com",
+      "methods": ["GET", "HEAD"],
+      "path_prefixes": ["/repos/"],
+      "credential": {
+        "header": "Authorization",
+        "placeholder": "Bearer placeholder-github-token",
+        "secret_env": "GITHUB_TOKEN",
+        "prefix": "Bearer "
+      }
+    }
+  ],
+  "guest_env": {
+    "GITHUB_TOKEN": "placeholder-github-token"
+  }
+}

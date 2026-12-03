@@ -1,0 +1,71 @@
+"""Command-line entrypoint for agent-egress-proxy."""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+import time
+from typing import List, Optional
+
+from agent_egress_proxy.proxy import AgentEgressProxy, EgressPolicy, build_sandbox_env
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agent-egress-proxy",
+        description="Default-deny HTTP/HTTPS egress proxy with host-side credential injection for sandboxed AI agents.",
+    )
+    parser.add_argument("--policy", required=True, help="Path to JSON egress proxy policy file")
+    parser.add_argument("--ioc-file", default=None, help="Optional JSON IOC denylist file (overrides allow rules)")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8690, help="Listen port (default: 8690; use 0 for ephemeral)")
+    parser.add_argument("--audit-log", default=None, help="Optional JSONL audit log output path")
+    parser.add_argument(
+        "--allow-private-targets",
+        action="store_true",
+        help="Allow loopback/RFC1918 targets (intended for local hermetic testing only)",
+    )
+    parser.add_argument(
+        "cmd",
+        nargs=argparse.REMAINDER,
+        help="Optional command to execute inside the sanitized proxy environment (pass after --)",
+    )
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    policy = EgressPolicy.from_file(
+        args.policy,
+        allow_private_targets=args.allow_private_targets,
+        ioc_path=args.ioc_file,
+    )
+    with AgentEgressProxy(
+        policy=policy,
+        host=args.host,
+        port=args.port,
+        audit_log_path=args.audit_log,
+    ) as proxy:
+        print(
+            f"[agent-egress-proxy] listening on {proxy.proxy_url} (ephemeral CA: {proxy.ca_cert_path})",
+            flush=True,
+        )
+        try:
+            cmd = list(args.cmd)
+            if cmd and cmd[0] == "--":
+                cmd = cmd[1:]
+            if cmd:
+                child_env = build_sandbox_env(proxy.proxy_url, proxy.ca_cert_path, policy)
+                res = subprocess.run(cmd, env=child_env, check=False)
+                return int(res.returncode)
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
