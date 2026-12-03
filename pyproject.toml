@@ -53,9 +53,9 @@ dev = [
 agent-egress-proxy = "agent_egress_proxy.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/mc493/mc493-agent-egress-proxy"
-Repository = "https://github.com/mc493/mc493-agent-egress-proxy"
-Issues = "https://github.com/mc493/mc493-agent-egress-proxy/issues"
+Homepage = "https://github.com/mc493/agent-egress-proxy"
+Repository = "https://github.com/mc493/agent-egress-proxy"
+Issues = "https://github.com/mc493/agent-egress-proxy/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

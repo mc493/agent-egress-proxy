@@ -5,8 +5,8 @@ Contributions that strengthen proxy isolation, add protocol edge-case tests, or 
 ## Development Setup
 
 ```bash
-git clone https://github.com/mc493/mc493-agent-egress-proxy.git
-cd mc493-agent-egress-proxy
+git clone https://github.com/mc493/agent-egress-proxy.git
+cd agent-egress-proxy
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"

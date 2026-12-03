@@ -2,8 +2,8 @@
 
 ### Default-Deny HTTP/HTTPS Egress Proxy with Host-Side Credential Injection for Sandboxed AI Agents
 
-[![CI](https://github.com/mc493/mc493-agent-egress-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/mc493/mc493-agent-egress-proxy/actions)
-[![Release](https://img.shields.io/github/v/tag/mc493/mc493-agent-egress-proxy?color=blue&label=Release)](https://github.com/mc493/mc493-agent-egress-proxy/releases)
+[![CI](https://github.com/mc493/agent-egress-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/mc493/agent-egress-proxy/actions)
+[![Release](https://img.shields.io/github/v/tag/mc493/agent-egress-proxy?color=blue&label=Release)](https://github.com/mc493/agent-egress-proxy/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![Zero-Trust Egress](https://img.shields.io/badge/Policy-Default--Deny-brightgreen.svg)](#security-invariants)
@@ -45,8 +45,8 @@ flowchart TD
 ### Install
 
 ```bash
-git clone https://github.com/mc493/mc493-agent-egress-proxy.git
-cd mc493-agent-egress-proxy
+git clone https://github.com/mc493/agent-egress-proxy.git
+cd agent-egress-proxy
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
@@ -66,7 +66,7 @@ export GITHUB_TOKEN="ghp_real_host_token_never_exposed_to_guest"
 agent-egress-proxy \
   --policy examples/policy.github-readonly.json \
   --audit-log /tmp/egress_audit.jsonl \
-  -- python3 -c 'import os, httpx; print("guest env:", os.environ["GITHUB_TOKEN"]); r = httpx.get("https://api.github.com/repos/mc493/mc493-agent-egress-proxy", headers={"Authorization": f"Bearer {os.environ[\"GITHUB_TOKEN\"]}"}); print("status:", r.status_code)'
+  -- python3 -c 'import os, httpx; print("guest env:", os.environ["GITHUB_TOKEN"]); r = httpx.get("https://api.github.com/repos/mc493/agent-egress-proxy", headers={"Authorization": f"Bearer {os.environ[\"GITHUB_TOKEN\"]}"}); print("status:", r.status_code)'
 ```
 
 Inside the child process:
