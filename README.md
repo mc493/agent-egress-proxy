@@ -179,6 +179,7 @@ The test suite executes real local HTTPS MITM tunnels, plain HTTP proxy dispatch
 | Layer | Repository | Scope |
 | :--- | :--- | :--- |
 | **Origin Incident Postmortem** | [`ai-agent-scunthorpe-cctv-leak`](https://github.com/mc493/ai-agent-scunthorpe-cctv-leak) | Real-world AppSec case study on lexical collisions, BOLA, and inverted agent authorization |
+| **Inbound MCP Tool Gate** | [`mcp-temporal-guard`](https://github.com/mc493/mcp-temporal-guard) | Zero-dependency fail-closed policy loader, canonical path jail, SQLite FOTL temporal rules with proofs, and offline audit replay |
 | **Outbound Egress Gate** | **`agent-egress-proxy`** *(this repo)* | Default-deny HTTP/HTTPS proxy, host-side secret injection, anti-302 bounce, and SSRF hardening |
 | **Kernel Defense Toolkit** | [`kshield`](https://github.com/mc493/kshield) | Zero-downtime Linux kernel compensating controls and tamper-evident WORM audit attestation |
 
