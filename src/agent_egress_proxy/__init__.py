@@ -1,7 +1,10 @@
 """Default-deny HTTP/HTTPS egress proxy with host-side credential injection."""
 
 from agent_egress_proxy.proxy import (
+    DEFAULT_CLIENT_TIMEOUT,
+    DEFAULT_MAX_CONNECTIONS,
     MAX_BODY_BYTES,
+    MAX_HEADER_BYTES,
     MAX_HEADER_COUNT,
     MAX_LEAF_CACHE,
     MAX_RESPONSE_BYTES,
@@ -15,19 +18,23 @@ from agent_egress_proxy.proxy import (
     SSRFPinnedNetworkBackend,
     build_sandbox_env,
     redact_secrets,
+    resolve_credential_substitution,
     resolve_public_host_ips,
     substitute_credential_headers,
 )
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 __all__ = [
     "__version__",
     "AgentEgressProxy",
+    "DEFAULT_CLIENT_TIMEOUT",
+    "DEFAULT_MAX_CONNECTIONS",
     "EgressPolicy",
     "EgressRule",
     "EphemeralCertAuthority",
     "MAX_BODY_BYTES",
+    "MAX_HEADER_BYTES",
     "MAX_HEADER_COUNT",
     "MAX_LEAF_CACHE",
     "MAX_RESPONSE_BYTES",
@@ -37,6 +44,7 @@ __all__ = [
     "SSRFPinnedNetworkBackend",
     "build_sandbox_env",
     "redact_secrets",
+    "resolve_credential_substitution",
     "resolve_public_host_ips",
     "substitute_credential_headers",
 ]

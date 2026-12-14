@@ -9,6 +9,8 @@ import time
 from typing import List, Optional
 
 from agent_egress_proxy.proxy import (
+    DEFAULT_CLIENT_TIMEOUT,
+    DEFAULT_MAX_CONNECTIONS,
     MAX_RESPONSE_BYTES,
     AgentEgressProxy,
     EgressPolicy,
@@ -31,6 +33,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=MAX_RESPONSE_BYTES,
         help=f"Maximum upstream response body size in bytes (default: {MAX_RESPONSE_BYTES})",
+    )
+    parser.add_argument(
+        "--client-timeout",
+        type=float,
+        default=DEFAULT_CLIENT_TIMEOUT,
+        help=f"Client socket read/write deadline in seconds (default: {DEFAULT_CLIENT_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--max-connections",
+        type=int,
+        default=DEFAULT_MAX_CONNECTIONS,
+        help=f"Maximum concurrent client connections (default: {DEFAULT_MAX_CONNECTIONS})",
     )
     parser.add_argument(
         "--allow-private-targets",
@@ -73,6 +87,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         audit_log_path=args.audit_log,
         max_response_bytes=args.max_response_bytes,
         allow_non_loopback=args.unsafe_allow_non_loopback,
+        client_timeout=args.client_timeout,
+        max_connections=args.max_connections,
     ) as proxy:
         print(
             f"[agent-egress-proxy] listening on {proxy.proxy_url} (ephemeral CA: {proxy.ca_cert_path})",

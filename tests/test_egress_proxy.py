@@ -33,6 +33,7 @@ if _SRC_DIR not in sys.path:
 import agent_egress_proxy as ep  # noqa: E402
 from agent_egress_proxy.proxy import (  # noqa: E402
     MAX_BODY_BYTES,
+    MAX_HEADER_BYTES,
     MAX_HEADER_COUNT,
     RESERVED_SANDBOX_ENV_KEYS,
     SSRFBlockedError,
@@ -874,6 +875,164 @@ class TestAgentEgressProxy(unittest.TestCase):
         self.assertEqual(len(results), 8)
         for expected_ip, dialed_ip in results:
             self.assertEqual(expected_ip, dialed_ip)
+
+    def test_fail_closed_missing_host_secret_mismatch_and_whitespace_placeholder(self) -> None:
+        # Whitespace-only placeholder & invalid credential header name rejected at load
+        for bad_cred in (
+            {"header": "Authorization", "secret_env": "GITHUB_TOKEN", "placeholder": "   "},
+            {"header": "Auth Header", "secret_env": "GITHUB_TOKEN", "placeholder": "tok"},
+            {
+                "header": "Authorization",
+                "secret_env": "GITHUB_TOKEN",
+                "placeholder": "tok",
+                "require_credential": "yes",
+            },
+        ):
+            with self.assertRaises(ValueError):
+                ep.EgressPolicy({"allow": [{"origin": "https://api.github.com", "credential": bad_cred}]})
+
+        # 1. Missing host secret -> 503 DENY_MISSING_CREDENTIAL (never forwards placeholder upstream)
+        with ep.AgentEgressProxy(
+            policy=self.policy,
+            host_env={},
+            upstream_ca_file=str(self.cert_path),
+        ) as proxy_missing_secret:
+            code, _, body = proxy_missing_secret._dispatch_upstream(
+                "https",
+                "127.0.0.1",
+                self.up_port,
+                "GET",
+                "/repos/acme/demo",
+                {"Authorization": self.placeholder},
+                b"",
+            )
+            self.assertEqual(code, 503)
+            self.assertIn(b"missing", body.lower())
+            self.assertEqual(proxy_missing_secret.audit_events[-1]["action"], "DENY_MISSING_CREDENTIAL")
+            self.assertEqual(self.upstream_hits, 0)
+
+        # 2. Mismatched guest Authorization header -> 403 DENY_CREDENTIAL_MISMATCH
+        code_mis, _, body_mis = self.proxy._dispatch_upstream(
+            "https",
+            "127.0.0.1",
+            self.up_port,
+            "GET",
+            "/repos/acme/demo",
+            {"Authorization": "Bearer attacker-forged-token"},
+            b"",
+        )
+        self.assertEqual(code_mis, 403)
+        self.assertIn(b"does not match", body_mis)
+        self.assertEqual(self.proxy.audit_events[-1]["action"], "DENY_CREDENTIAL_MISMATCH")
+        self.assertEqual(self.upstream_hits, 0)
+
+        # 3. require_credential=True denies when header is omitted
+        req_policy = ep.EgressPolicy(
+            {
+                "allow_private_targets": True,
+                "allow": [
+                    {
+                        "origin": f"https://127.0.0.1:{self.up_port}",
+                        "methods": ["GET"],
+                        "path_prefixes": ["/repos/"],
+                        "credential": {
+                            "header": "Authorization",
+                            "placeholder": self.placeholder,
+                            "secret_env": "GITHUB_TOKEN",
+                            "require_credential": True,
+                        },
+                    }
+                ],
+            }
+        )
+        with ep.AgentEgressProxy(policy=req_policy, host_env={"GITHUB_TOKEN": self.real_secret}) as req_proxy:
+            code_req, _, _ = req_proxy._dispatch_upstream(
+                "https", "127.0.0.1", self.up_port, "GET", "/repos/acme/demo", {}, b""
+            )
+            self.assertEqual(code_req, 403)
+            self.assertEqual(req_proxy.audit_events[-1]["action"], "DENY_CREDENTIAL_REQUIRED")
+            self.assertEqual(self.upstream_hits, 0)
+
+    def test_slowloris_header_bytes_cap_and_connection_concurrency_limit(self) -> None:
+        with self.assertRaises(ValueError):
+            ep.AgentEgressProxy(policy=self.policy, client_timeout=0)
+        with self.assertRaises(ValueError):
+            ep.AgentEgressProxy(policy=self.policy, max_connections=0)
+
+        # 1. Total header bytes > MAX_HEADER_BYTES over TLS MITM rejected with 431
+        big_hdr_val = "A" * (MAX_HEADER_BYTES + 1024)
+        tls_big_hdr = (
+            f"GET /repos/acme/demo HTTP/1.1\r\nHost: 127.0.0.1:{self.up_port}\r\nX-Big: {big_hdr_val}\r\n\r\n"
+        ).encode("latin-1")
+        self.assertTrue(self._raw_tls_mitm_exchange(tls_big_hdr).startswith("HTTP/1.1 431"))
+        self.assertEqual(self.upstream_hits, 0)
+
+        # 2. Concurrency limit rejects excess socket with 503 and Slowloris socket times out cleanly
+        with ep.AgentEgressProxy(
+            policy=self.policy,
+            host_env={"GITHUB_TOKEN": self.real_secret},
+            upstream_ca_file=str(self.cert_path),
+            client_timeout=0.35,
+            max_connections=1,
+        ) as bounded_proxy:
+            slow_sock = socket.create_connection(("127.0.0.1", bounded_proxy.port), timeout=2.0)
+            try:
+                slow_sock.sendall(b"GET http://127.0.0.1/api/slow ")
+                # Poll briefly until slow_sock holds the single connection slot, then verify 2nd socket gets 503
+                got_503 = False
+                for _ in range(10):
+                    with socket.create_connection(("127.0.0.1", bounded_proxy.port), timeout=2.0) as s2:
+                        s2.sendall(
+                            f"GET http://127.0.0.1:{self.http_port}/api/check HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{self.http_port}\r\n\r\n".encode("latin-1")
+                        )
+                        resp_2 = s2.recv(4096).decode("latin-1", errors="replace")
+                        if resp_2.startswith("HTTP/1.1 503"):
+                            got_503 = True
+                            break
+                self.assertTrue(got_503, "Expected 503 when concurrency capacity is saturated")
+            finally:
+                slow_sock.close()
+
+            # After slow socket closes/times out, slot is released and normal HTTP succeeds
+            with httpx.Client(proxy=bounded_proxy.proxy_url, follow_redirects=False, timeout=5.0) as client:
+                r_ok = client.get(f"http://127.0.0.1:{self.http_port}/api/recovered")
+                self.assertEqual(r_ok.status_code, 200)
+
+    def test_multi_ip_validated_failover_without_second_dns_lookup(self) -> None:
+        dialed: list[str] = []
+
+        class _FailoverBackend(httpcore.NetworkBackend):
+            def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+                dialed.append(host)
+                if host == "1.1.1.1":
+                    raise OSError("first CDN IP unreachable")
+                return object()  # type: ignore[return-value]
+
+            def connect_unix_socket(self, path, timeout=None, socket_options=None):
+                raise AssertionError("unix socket forbidden")
+
+            def sleep(self, seconds):
+                return None
+
+        dns_calls = {"n": 0}
+
+        def dns_once(host: str, port: int | None) -> list[str]:
+            dns_calls["n"] += 1
+            return ["1.1.1.1", "8.8.8.8"] if dns_calls["n"] == 1 else ["127.0.0.1"]
+
+        validated = resolve_public_host_ips("cdn.example", 443, resolve_fn=dns_once)
+        backend = SSRFPinnedNetworkBackend(allow_private_targets=False, resolve_fn=dns_once, inner=_FailoverBackend())
+        with backend.pin_host("cdn.example", validated):
+            backend.connect_tcp("cdn.example", 443)
+        self.assertEqual(dialed, ["1.1.1.1", "8.8.8.8"])
+        self.assertEqual(dns_calls["n"], 1)
+
+        # Mixed public + private pinned list fails closed before dialing ANY IP
+        dialed.clear()
+        with backend.pin_host("poison.example", ["1.1.1.1", "127.0.0.1"]), self.assertRaises(SSRFBlockedError):
+            backend.connect_tcp("poison.example", 443)
+        self.assertEqual(dialed, [])
 
 
 if __name__ == "__main__":

@@ -57,9 +57,12 @@ from cryptography.x509.oid import NameOID
 
 MAX_LEAF_CACHE = 256
 MAX_HEADER_COUNT = 128
+MAX_HEADER_BYTES = 64 * 1024  # 64 KiB total inbound header block cap
 MAX_DECODE_PASSES = 10
 MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB inbound request body safety cap
 MAX_RESPONSE_BYTES = 25 * 1024 * 1024  # 25 MiB upstream response body safety cap
+DEFAULT_CLIENT_TIMEOUT = 15.0  # seconds per client socket read/write deadline
+DEFAULT_MAX_CONNECTIONS = 64  # bounded concurrent client handlers
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _BLOCKED_INTERNAL_SUFFIXES = (".localhost", ".local", ".internal")
 _BLOCKED_INTERNAL_HOSTS = frozenset({"localhost", "localhost.localdomain", "metadata.google.internal"})
@@ -294,12 +297,15 @@ class SSRFPinnedNetworkBackend(httpcore.NetworkBackend):
         self._local = threading.local()
 
     @contextlib.contextmanager
-    def pin_host(self, host: str, pinned_ip: str) -> Iterator[None]:
-        """Pins ``host -> pinned_ip`` strictly for the current thread's upstream call."""
+    def pin_host(self, host: str, pinned_ips: Union[str, Sequence[str]]) -> Iterator[None]:
+        """Pins ``host -> (validated_ip, ...)`` strictly for the current thread's upstream call."""
         norm = host.strip("[]").strip().lower().rstrip(".")
+        ip_tuple = (pinned_ips,) if isinstance(pinned_ips, str) else tuple(pinned_ips)
+        if not ip_tuple:
+            raise SSRFBlockedError(f"Empty pinned IP list for {host!r}")
         prev = getattr(self._local, "pinned", None)
         merged = dict(prev) if prev else {}
-        merged[norm] = pinned_ip
+        merged[norm] = ip_tuple
         self._local.pinned = merged
         try:
             yield
@@ -324,29 +330,40 @@ class SSRFPinnedNetworkBackend(httpcore.NetworkBackend):
             )
 
         norm = host.strip("[]").strip().lower().rstrip(".")
-        pinned_map: Optional[Dict[str, str]] = getattr(self._local, "pinned", None)
-        target_ip: Optional[str] = pinned_map.get(norm) if pinned_map else None
+        pinned_map: Optional[Dict[str, Tuple[str, ...]]] = getattr(self._local, "pinned", None)
+        pinned_tuple: Optional[Tuple[str, ...]] = pinned_map.get(norm) if pinned_map else None
 
-        if target_ip is not None:
-            if "%" in target_ip:
-                raise SSRFBlockedError(f"Blocked scoped pinned IP: {target_ip!r}")
-            try:
-                ip_obj = ipaddress.ip_address(target_ip)
-            except ValueError as exc:
-                raise SSRFBlockedError(f"Invalid pinned IP: {target_ip!r}") from exc
-            if _is_private_or_reserved_ip(ip_obj):
-                raise SSRFBlockedError(f"Pinned IP failed SSRF invariant: {target_ip!r}")
+        candidate_ips: Tuple[str, ...]
+        if pinned_tuple is not None:
+            for ip_str in pinned_tuple:
+                if "%" in ip_str:
+                    raise SSRFBlockedError(f"Blocked scoped pinned IP: {ip_str!r}")
+                try:
+                    ip_obj = ipaddress.ip_address(ip_str)
+                except ValueError as exc:
+                    raise SSRFBlockedError(f"Invalid pinned IP: {ip_str!r}") from exc
+                if _is_private_or_reserved_ip(ip_obj):
+                    raise SSRFBlockedError(f"Pinned IP failed SSRF invariant: {ip_str!r}")
+            candidate_ips = pinned_tuple
         else:
-            validated_ips = resolve_public_host_ips(norm, port, resolve_fn=self._resolve_fn)
-            target_ip = validated_ips[0]
+            candidate_ips = tuple(resolve_public_host_ips(norm, port, resolve_fn=self._resolve_fn))
 
-        return self._inner.connect_tcp(
-            target_ip,
-            port,
-            timeout=timeout,
-            local_address=local_address,
-            socket_options=socket_options,
-        )
+        last_exc: Optional[Exception] = None
+        for target_ip in candidate_ips:
+            try:
+                return self._inner.connect_tcp(
+                    target_ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (OSError, httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                last_exc = exc
+                continue
+        if last_exc is not None:
+            raise last_exc
+        raise SSRFBlockedError(f"No validated IP addresses available for {host!r}")
 
     def connect_unix_socket(
         self,
@@ -405,6 +422,9 @@ def _parse_bounded_content_length(
     pairs = _iter_header_pairs(headers)
     if len(pairs) > MAX_HEADER_COUNT:
         return 0, (431, f"Too many request headers (max {MAX_HEADER_COUNT})\n")
+    total_header_bytes = sum(len(k) + len(v) + 4 for k, v in pairs)
+    if total_header_bytes > MAX_HEADER_BYTES:
+        return 0, (431, f"Request headers exceed maximum allowed size ({MAX_HEADER_BYTES} bytes)\n")
 
     cl_val: Optional[str] = None
     has_transfer_encoding = False
@@ -497,17 +517,22 @@ class EgressRule:
             placeholder = cred.get("placeholder")
             prefix = cred.get("prefix", "")
             allow_sub = cred.get("allow_substring", cred.get("allowSubstring", False))
+            require_cred = cred.get("require_credential", cred.get("requireCredential", False))
 
             if not isinstance(header_name, str) or not header_name.strip():
                 raise ValueError("credential.header must be a non-empty string")
+            if any(ch in header_name.strip() for ch in (" ", "\t", "\r", "\n", "\x00", ":")):
+                raise ValueError(f"credential.header contains invalid characters: {header_name!r}")
             if not isinstance(secret_env, str) or not secret_env.strip():
                 raise ValueError("credential.secret_env must be a non-empty string")
-            if not isinstance(placeholder, str) or not placeholder:
-                raise ValueError("credential.placeholder must be a non-empty string")
+            if not isinstance(placeholder, str) or not placeholder.strip():
+                raise ValueError("credential.placeholder must be a non-empty, non-whitespace string")
             if not isinstance(prefix, str):
                 raise ValueError("credential.prefix must be a string")
             if not isinstance(allow_sub, bool):
                 raise ValueError("credential.allow_substring must be a boolean")
+            if not isinstance(require_cred, bool):
+                raise ValueError("credential.require_credential must be a boolean")
 
             self.credential = {
                 "header": header_name.strip(),
@@ -515,6 +540,7 @@ class EgressRule:
                 "secret_env": secret_env.strip(),
                 "prefix": prefix,
                 "allow_substring": allow_sub,
+                "require_credential": require_cred,
             }
 
     def matches_host_port(self, scheme: str, host: str, port: int) -> bool:
@@ -810,6 +836,74 @@ def redact_secrets(text: str, secrets: List[str]) -> str:
     return out
 
 
+def resolve_credential_substitution(
+    headers: Dict[str, str],
+    rule: EgressRule,
+    host_env: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, str], bool, Optional[Tuple[int, str, str]]]:
+    """Substitutes a guest placeholder header with the real host secret, failing closed on errors.
+
+    Returns ``(updated_headers, injected_bool, optional_denial)``, where ``optional_denial``
+    is ``(http_status, audit_action, error_message)`` whenever a credential-bearing rule
+    encounters a missing host secret, placeholder mismatch, or missing required header.
+    """
+    env = host_env if host_env is not None else os.environ
+    updated = dict(headers)
+    if not rule.credential:
+        return updated, False, None
+
+    target_hdr = rule.credential["header"]
+    placeholder = rule.credential.get("placeholder", "")
+    secret_env = rule.credential["secret_env"]
+    prefix = rule.credential.get("prefix", "")
+    allow_substring = bool(rule.credential.get("allow_substring", False))
+    require_cred = bool(rule.credential.get("require_credential", False))
+
+    if not placeholder or not placeholder.strip():
+        return updated, False, (500, "DENY_CREDENTIAL_MISCONFIGURED", "Empty credential placeholder rejected\n")
+
+    matched_keys = [k for k in updated if k.lower() == target_hdr.lower()]
+    if len(matched_keys) > 1:
+        return updated, False, (400, "DENY_MALFORMED_HEADERS", "Duplicate credential header rejected\n")
+    if not matched_keys:
+        if require_cred:
+            return updated, False, (403, "DENY_CREDENTIAL_REQUIRED", "Required credential placeholder header missing\n")
+        return updated, False, None
+
+    matched_key = matched_keys[0]
+    guest_val = updated[matched_key]
+    exact_match = hmac.compare_digest(guest_val.encode("utf-8"), placeholder.encode("utf-8"))
+    sub_match = allow_substring and (placeholder in guest_val)
+    if not exact_match and not sub_match:
+        return (
+            updated,
+            False,
+            (403, "DENY_CREDENTIAL_MISMATCH", "Credential header does not match configured placeholder\n"),
+        )
+
+    secret_val = env.get(secret_env, "")
+    if not secret_val:
+        return (
+            updated,
+            False,
+            (
+                503,
+                "DENY_MISSING_CREDENTIAL",
+                "Configured host credential is missing; refusing to forward placeholder\n",
+            ),
+        )
+
+    if not exact_match and sub_match:
+        updated[matched_key] = guest_val.replace(placeholder, secret_val)
+        return updated, True, None
+
+    if prefix and not secret_val.startswith(prefix):
+        updated[matched_key] = f"{prefix}{secret_val}"
+    else:
+        updated[matched_key] = secret_val
+    return updated, True, None
+
+
 def substitute_credential_headers(
     headers: Dict[str, str],
     rule: EgressRule,
@@ -819,41 +913,8 @@ def substitute_credential_headers(
 
     Returns ``(updated_headers, injected_bool)``.
     """
-    env = host_env if host_env is not None else os.environ
-    updated = dict(headers)
-    if not rule.credential:
-        return updated, False
-
-    target_hdr = rule.credential["header"]
-    placeholder = rule.credential.get("placeholder", "")
-    secret_env = rule.credential["secret_env"]
-    prefix = rule.credential.get("prefix", "")
-    allow_substring = bool(rule.credential.get("allow_substring", False))
-
-    if not placeholder:
-        return updated, False
-
-    secret_val = env.get(secret_env, "")
-    if not secret_val:
-        return updated, False
-
-    matched_keys = [k for k in updated if k.lower() == target_hdr.lower()]
-    if len(matched_keys) != 1:
-        return updated, False
-    matched_key = matched_keys[0]
-
-    guest_val = updated[matched_key]
-    if not hmac.compare_digest(guest_val.encode("utf-8"), placeholder.encode("utf-8")):
-        if allow_substring and placeholder in guest_val:
-            updated[matched_key] = guest_val.replace(placeholder, secret_val)
-            return updated, True
-        return updated, False
-
-    if prefix and not secret_val.startswith(prefix):
-        updated[matched_key] = f"{prefix}{secret_val}"
-    else:
-        updated[matched_key] = secret_val
-    return updated, True
+    updated, injected, _ = resolve_credential_substitution(headers, rule, host_env=host_env)
+    return updated, injected
 
 
 def build_sandbox_env(
@@ -921,9 +982,15 @@ class AgentEgressProxy:
         max_response_bytes: int = MAX_RESPONSE_BYTES,
         resolve_fn: Optional[Callable[[str, Optional[int]], List[str]]] = None,
         allow_non_loopback: bool = False,
+        client_timeout: float = DEFAULT_CLIENT_TIMEOUT,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
     ):
         if max_response_bytes <= 0:
             raise ValueError("max_response_bytes must be a positive integer")
+        if client_timeout <= 0:
+            raise ValueError("client_timeout must be positive")
+        if max_connections <= 0:
+            raise ValueError("max_connections must be a positive integer")
         if not allow_non_loopback and not _is_loopback_bind_host(host):
             raise ValueError(
                 f"Refusing to bind unauthenticated proxy to non-loopback address {host!r}; "
@@ -935,6 +1002,9 @@ class AgentEgressProxy:
         self.upstream_ca_file = upstream_ca_file
         self.audit_log_path = audit_log_path
         self.max_response_bytes = int(max_response_bytes)
+        self.client_timeout = float(client_timeout)
+        self.max_connections = int(max_connections)
+        self._conn_sem = threading.BoundedSemaphore(self.max_connections)
         self._resolve_fn = resolve_fn
         self._stopped = False
         self._stop_lock = threading.Lock()
@@ -961,6 +1031,27 @@ class AgentEgressProxy:
 
         class ProxyHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+
+            def handle(self) -> None:
+                if not proxy_ref._conn_sem.acquire(blocking=False):
+                    msg = b"Proxy concurrency capacity exceeded\n"
+                    try:
+                        self.connection.settimeout(2.0)
+                        self.connection.sendall(
+                            b"HTTP/1.1 503 Service Unavailable\r\n"
+                            b"Content-Type: text/plain; charset=utf-8\r\n"
+                            + f"Content-Length: {len(msg)}\r\n".encode("latin-1")
+                            + b"Connection: close\r\n\r\n"
+                            + msg
+                        )
+                    except OSError:
+                        pass
+                    return
+                try:
+                    self.connection.settimeout(proxy_ref.client_timeout)
+                    super().handle()
+                finally:
+                    proxy_ref._conn_sem.release()
 
             def log_message(self, format: str, *args: Any) -> None:
                 return
@@ -1152,11 +1243,10 @@ class AgentEgressProxy:
                 self._record_audit("DENY_MALFORMED_HEADERS", method, full_url, 400, False)
                 return 400, {"Content-Type": "text/plain"}, b"Duplicate credential header rejected\n"
 
-        pinned_ip: Optional[str] = None
+        validated_ips: Optional[List[str]] = None
         if not self.policy.allow_private_targets:
             try:
                 validated_ips = resolve_public_host_ips(host, port, resolve_fn=self._resolve_fn)
-                pinned_ip = validated_ips[0]
             except SSRFBlockedError:
                 self._record_audit("DENY_SSRF", method, full_url, 403, False)
                 return 403, {"Content-Type": "text/plain"}, b"Blocked private/reserved destination\n"
@@ -1172,11 +1262,17 @@ class AgentEgressProxy:
                 "connection",
             ):
                 fwd_headers[k] = v
-        fwd_headers, injected = substitute_credential_headers(fwd_headers, rule, host_env=self.host_env)
+        fwd_headers, injected, cred_err = resolve_credential_substitution(
+            fwd_headers, rule, host_env=self.host_env
+        )
+        if cred_err is not None:
+            err_code, err_action, err_msg = cred_err
+            self._record_audit(err_action, method, full_url, err_code, False)
+            return err_code, {"Content-Type": "text/plain"}, err_msg.encode("utf-8")
 
         pin_ctx = (
-            self._pinned_backend.pin_host(host, pinned_ip)
-            if pinned_ip is not None
+            self._pinned_backend.pin_host(host, validated_ips)
+            if validated_ips is not None
             else contextlib.nullcontext()
         )
         try:
@@ -1223,22 +1319,41 @@ class AgentEgressProxy:
             return 502, {"Content-Type": "text/plain"}, f"Upstream proxy error: {safe_msg}\n".encode()
 
     def _handle_mitm_tls_stream(self, tls_sock: ssl.SSLSocket, host: str, port: int) -> None:
+        tls_sock.settimeout(self.client_timeout)
         rfile = tls_sock.makefile("rb")
         wfile = tls_sock.makefile("wb")
         try:
-            req_line = rfile.readline(65536).decode("latin-1")
-            if not req_line:
+            req_line_raw = rfile.readline(MAX_HEADER_BYTES + 1)
+            if not req_line_raw:
                 return
+            if len(req_line_raw) > MAX_HEADER_BYTES:
+                err_raw = f"Request line exceeds {MAX_HEADER_BYTES} bytes\n".encode("utf-8")
+                wfile.write(
+                    f"HTTP/1.1 414 URI Too Long\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                    f"Content-Length: {len(err_raw)}\r\nConnection: close\r\n\r\n".encode("latin-1")
+                )
+                wfile.write(err_raw)
+                wfile.flush()
+                return
+            req_line = req_line_raw.decode("latin-1")
             parts = req_line.strip().split(" ", 2)
             if len(parts) < 2:
                 return
             method, path = parts[0].upper(), parts[1]
 
             raw_headers: List[Tuple[str, str]] = []
+            total_header_bytes = len(req_line_raw)
             framing_err: Optional[Tuple[int, str]] = None
             while True:
-                hline = rfile.readline(65536).decode("latin-1")
-                if not hline or hline in ("\r\n", "\n"):
+                hline_raw = rfile.readline(MAX_HEADER_BYTES + 1)
+                if not hline_raw:
+                    break
+                total_header_bytes += len(hline_raw)
+                if total_header_bytes > MAX_HEADER_BYTES:
+                    framing_err = (431, f"Request headers exceed maximum allowed size ({MAX_HEADER_BYTES} bytes)\n")
+                    break
+                hline = hline_raw.decode("latin-1")
+                if hline in ("\r\n", "\n"):
                     break
                 if ":" not in hline:
                     framing_err = (400, "Malformed HTTP header line rejected\n")
@@ -1268,6 +1383,15 @@ class AgentEgressProxy:
                 return
 
             body = rfile.read(nbytes) if nbytes > 0 else b""
+            if nbytes > 0 and len(body) < nbytes:
+                err_raw = b"Incomplete request body\n"
+                wfile.write(
+                    f"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                    f"Content-Length: {len(err_raw)}\r\nConnection: close\r\n\r\n".encode("latin-1")
+                )
+                wfile.write(err_raw)
+                wfile.flush()
+                return
 
             code, resp_hdrs, resp_body = self._dispatch_upstream(
                 "https", host, port, method, path, raw_headers, body
