@@ -8,7 +8,12 @@ import sys
 import time
 from typing import List, Optional
 
-from agent_egress_proxy.proxy import AgentEgressProxy, EgressPolicy, build_sandbox_env
+from agent_egress_proxy.proxy import (
+    MAX_RESPONSE_BYTES,
+    AgentEgressProxy,
+    EgressPolicy,
+    build_sandbox_env,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -21,6 +26,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8690, help="Listen port (default: 8690; use 0 for ephemeral)")
     parser.add_argument("--audit-log", default=None, help="Optional JSONL audit log output path")
+    parser.add_argument(
+        "--max-response-bytes",
+        type=int,
+        default=MAX_RESPONSE_BYTES,
+        help=f"Maximum upstream response body size in bytes (default: {MAX_RESPONSE_BYTES})",
+    )
     parser.add_argument(
         "--allow-private-targets",
         action="store_true",
@@ -48,6 +59,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         host=args.host,
         port=args.port,
         audit_log_path=args.audit_log,
+        max_response_bytes=args.max_response_bytes,
     ) as proxy:
         print(
             f"[agent-egress-proxy] listening on {proxy.proxy_url} (ephemeral CA: {proxy.ca_cert_path})",

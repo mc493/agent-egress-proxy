@@ -31,6 +31,7 @@ Implements four defense-in-depth controls for sandboxed AI agent execution:
 from __future__ import annotations
 
 import collections
+import contextlib
 import datetime
 import hmac
 import http
@@ -45,8 +46,9 @@ import ssl
 import tempfile
 import threading
 import urllib.parse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+import httpcore
 import httpx
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -54,8 +56,15 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 MAX_LEAF_CACHE = 256
-MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB safety cap
+MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB inbound request body safety cap
+MAX_RESPONSE_BYTES = 25 * 1024 * 1024  # 25 MiB upstream response body safety cap
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_BLOCKED_INTERNAL_SUFFIXES = (".localhost", ".local", ".internal")
+_BLOCKED_INTERNAL_HOSTS = frozenset({"localhost", "localhost.localdomain", "metadata.google.internal"})
+
+
+class SSRFBlockedError(ValueError):
+    """Raised when a target host, resolved IP, or socket violates SSRF policy."""
 
 SENSITIVE_HOST_ENV_KEYS = (
     "GITHUB_TOKEN",
@@ -130,7 +139,8 @@ def _is_private_or_reserved_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     if (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -143,30 +153,186 @@ def _is_private_or_reserved_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address
     return False
 
 
-def _is_private_or_reserved_host(host: str) -> bool:
-    """Checks whether host resolves to loopback, RFC1918, CGNAT, IMDS, or link-local."""
-    clean = host.strip("[]").lower().rstrip(".")
-    if not clean or clean in ("localhost", "localhost.localdomain") or clean.endswith(".localhost"):
-        return True
-
-    candidates = [clean]
-    try:
-        infos = socket.getaddrinfo(clean, None, proto=socket.IPPROTO_TCP)
-    except OSError:
-        infos = []
+def _default_resolve_host(host: str, port: Optional[int]) -> List[str]:
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    addrs: List[str] = []
     for info in infos:
         sockaddr = info[4]
-        if sockaddr:
-            candidates.append(sockaddr[0])
+        if sockaddr and sockaddr[0] not in addrs:
+            addrs.append(sockaddr[0])
+    return addrs
 
-    for addr_str in candidates:
+
+def resolve_public_host_ips(
+    host: str,
+    port: Optional[int] = None,
+    resolve_fn: Optional[Callable[[str, Optional[int]], List[str]]] = None,
+) -> List[str]:
+    """Resolves ``host`` and validates EVERY returned IP is globally routable.
+
+    Fails closed (raises ``SSRFBlockedError``) on internal hostnames, DNS errors,
+    empty answers, scoped link-local addresses, or split-answer DNS containing any
+    private, loopback, CGNAT, IMDS, or reserved IP.
+    """
+    clean = host.strip("[]").strip().lower().rstrip(".")
+    if (
+        not clean
+        or clean in _BLOCKED_INTERNAL_HOSTS
+        or any(clean.endswith(sfx) for sfx in _BLOCKED_INTERNAL_SUFFIXES)
+    ):
+        raise SSRFBlockedError(f"Blocked internal hostname: {host!r}")
+
+    if "%" in clean:
+        raise SSRFBlockedError(f"Blocked scoped address: {host!r}")
+
+    resolved: List[str]
+    try:
+        ipaddress.ip_address(clean)
+        resolved = [clean]
+    except ValueError:
+        resolver = resolve_fn or _default_resolve_host
         try:
-            ip = ipaddress.ip_address(addr_str.split("%", 1)[0])
-        except ValueError:
-            continue
+            raw_addrs = resolver(clean, port)
+        except Exception as exc:
+            raise SSRFBlockedError(f"DNS resolution failed for {clean!r}: {exc}") from exc
+        resolved = list(dict.fromkeys(str(a).strip() for a in raw_addrs if str(a).strip()))
+
+    if not resolved:
+        raise SSRFBlockedError(f"DNS resolution returned zero addresses for {clean!r}")
+
+    for addr_str in resolved:
+        if "%" in addr_str:
+            raise SSRFBlockedError(f"Blocked scoped address {addr_str!r} for {clean!r}")
+        try:
+            ip = ipaddress.ip_address(addr_str)
+        except ValueError as exc:
+            raise SSRFBlockedError(f"Invalid resolved IP {addr_str!r} for {clean!r}") from exc
         if _is_private_or_reserved_ip(ip):
-            return True
-    return False
+            raise SSRFBlockedError(f"Blocked private/reserved IP {addr_str!r} for {clean!r}")
+
+    # Prefer validated IPv4 addresses first, followed by validated IPv6 addresses
+    ipv4s = [a for a in resolved if ":" not in a]
+    ipv6s = [a for a in resolved if ":" in a]
+    return ipv4s + ipv6s
+
+
+def _is_private_or_reserved_host(
+    host: str,
+    resolve_fn: Optional[Callable[[str, Optional[int]], List[str]]] = None,
+) -> bool:
+    """Checks whether host is blocked or fails closed on DNS/SSRF validation."""
+    try:
+        resolve_public_host_ips(host, resolve_fn=resolve_fn)
+        return False
+    except SSRFBlockedError:
+        return True
+
+
+class SSRFPinnedNetworkBackend(httpcore.NetworkBackend):
+    """Thread-safe httpcore network backend that pins TCP connects to validated public IPs.
+
+    Closes TTL=0 DNS-rebinding TOCTOU windows by dialing the pre-validated IP literal
+    directly while letting httpcore perform TLS SNI and X.509 certificate verification
+    against the original DNS hostname. Unconditionally blocks Unix domain sockets.
+    """
+
+    def __init__(
+        self,
+        *,
+        allow_private_targets: bool = False,
+        resolve_fn: Optional[Callable[[str, Optional[int]], List[str]]] = None,
+        inner: Optional[httpcore.NetworkBackend] = None,
+    ):
+        self._allow_private_targets = allow_private_targets
+        self._resolve_fn = resolve_fn
+        self._inner = inner or httpcore.SyncBackend()
+        self._local = threading.local()
+
+    @contextlib.contextmanager
+    def pin_host(self, host: str, pinned_ip: str) -> Iterator[None]:
+        """Pins ``host -> pinned_ip`` strictly for the current thread's upstream call."""
+        norm = host.strip("[]").strip().lower().rstrip(".")
+        prev = getattr(self._local, "pinned", None)
+        merged = dict(prev) if prev else {}
+        merged[norm] = pinned_ip
+        self._local.pinned = merged
+        try:
+            yield
+        finally:
+            self._local.pinned = prev
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: Optional[float] = None,
+        local_address: Optional[str] = None,
+        socket_options: Any = None,
+    ) -> httpcore.NetworkStream:
+        if self._allow_private_targets:
+            return self._inner.connect_tcp(
+                host,
+                port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+
+        norm = host.strip("[]").strip().lower().rstrip(".")
+        pinned_map: Optional[Dict[str, str]] = getattr(self._local, "pinned", None)
+        target_ip: Optional[str] = pinned_map.get(norm) if pinned_map else None
+
+        if target_ip is not None:
+            if "%" in target_ip:
+                raise SSRFBlockedError(f"Blocked scoped pinned IP: {target_ip!r}")
+            try:
+                ip_obj = ipaddress.ip_address(target_ip)
+            except ValueError as exc:
+                raise SSRFBlockedError(f"Invalid pinned IP: {target_ip!r}") from exc
+            if _is_private_or_reserved_ip(ip_obj):
+                raise SSRFBlockedError(f"Pinned IP failed SSRF invariant: {target_ip!r}")
+        else:
+            validated_ips = resolve_public_host_ips(norm, port, resolve_fn=self._resolve_fn)
+            target_ip = validated_ips[0]
+
+        return self._inner.connect_tcp(
+            target_ip,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    def connect_unix_socket(
+        self,
+        path: str,
+        timeout: Optional[float] = None,
+        socket_options: Any = None,
+    ) -> httpcore.NetworkStream:
+        raise SSRFBlockedError(f"Unix domain socket egress is prohibited: {path!r}")
+
+    def sleep(self, seconds: float) -> None:
+        self._inner.sleep(seconds)
+
+
+class _SSRFPinnedTransport(httpx.HTTPTransport):
+    """Synchronous httpx transport backed by ``SSRFPinnedNetworkBackend``."""
+
+    def __init__(
+        self,
+        backend: SSRFPinnedNetworkBackend,
+        *,
+        verify: Any = True,
+    ):
+        ssl_context = httpx.create_ssl_context(verify=verify, trust_env=False)
+        self._pool = httpcore.ConnectionPool(
+            ssl_context=ssl_context,
+            network_backend=backend,
+            max_connections=32,
+            max_keepalive_connections=0,
+            http1=True,
+            http2=False,
+        )
 
 
 def _parse_bounded_content_length(headers: Dict[str, str]) -> Tuple[int, Optional[Tuple[int, str]]]:
@@ -600,12 +766,18 @@ class AgentEgressProxy:
         upstream_ca_file: Optional[str] = None,
         audit_log_path: Optional[str] = None,
         timeout: float = 20.0,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
+        resolve_fn: Optional[Callable[[str, Optional[int]], List[str]]] = None,
     ):
+        if max_response_bytes <= 0:
+            raise ValueError("max_response_bytes must be a positive integer")
         self.policy = policy
         self.host = host
         self.host_env = dict(host_env) if host_env is not None else dict(os.environ)
         self.upstream_ca_file = upstream_ca_file
         self.audit_log_path = audit_log_path
+        self.max_response_bytes = int(max_response_bytes)
+        self._resolve_fn = resolve_fn
         self._stopped = False
         self._stop_lock = threading.Lock()
         self._tmpdir = tempfile.mkdtemp(prefix="agent_egress_ca_")
@@ -616,8 +788,12 @@ class AgentEgressProxy:
         ssl_verify: Any = True
         if self.upstream_ca_file:
             ssl_verify = ssl.create_default_context(cafile=self.upstream_ca_file)
+        self._pinned_backend = SSRFPinnedNetworkBackend(
+            allow_private_targets=self.policy.allow_private_targets,
+            resolve_fn=self._resolve_fn,
+        )
         self._client = httpx.Client(
-            verify=ssl_verify,
+            transport=_SSRFPinnedTransport(self._pinned_backend, verify=ssl_verify),
             follow_redirects=False,
             timeout=timeout,
             trust_env=False,
@@ -659,7 +835,9 @@ class AgentEgressProxy:
                     self._send_text(403, f"Egress denied by policy for {thost}:{tport}\n")
                     return
 
-                if not proxy_ref.policy.allow_private_targets and _is_private_or_reserved_host(thost):
+                if not proxy_ref.policy.allow_private_targets and _is_private_or_reserved_host(
+                    thost, resolve_fn=proxy_ref._resolve_fn
+                ):
                     proxy_ref._record_audit("DENY_SSRF", "CONNECT", f"https://{thost}:{tport}", 403, False)
                     self._send_text(403, f"Private/reserved egress target blocked: {thost}\n")
                     return
@@ -807,9 +985,14 @@ class AgentEgressProxy:
             self._record_audit("DENY", method, full_url, 403, False)
             return 403, {"Content-Type": "text/plain"}, f"Blocked by egress policy: {method} {origin}{path}\n".encode()
 
-        if not self.policy.allow_private_targets and _is_private_or_reserved_host(host):
-            self._record_audit("DENY_SSRF", method, full_url, 403, False)
-            return 403, {"Content-Type": "text/plain"}, b"Blocked private/reserved destination\n"
+        pinned_ip: Optional[str] = None
+        if not self.policy.allow_private_targets:
+            try:
+                validated_ips = resolve_public_host_ips(host, port, resolve_fn=self._resolve_fn)
+                pinned_ip = validated_ips[0]
+            except SSRFBlockedError:
+                self._record_audit("DENY_SSRF", method, full_url, 403, False)
+                return 403, {"Content-Type": "text/plain"}, b"Blocked private/reserved destination\n"
 
         fwd_headers = {
             k: v
@@ -818,10 +1001,48 @@ class AgentEgressProxy:
         }
         fwd_headers, injected = substitute_credential_headers(fwd_headers, rule, host_env=self.host_env)
 
+        pin_ctx = (
+            self._pinned_backend.pin_host(host, pinned_ip)
+            if pinned_ip is not None
+            else contextlib.nullcontext()
+        )
         try:
-            resp = self._client.request(method, full_url, headers=fwd_headers, content=body)
-            self._record_audit("ALLOW", method, full_url, resp.status_code, injected)
-            return resp.status_code, dict(resp.headers), resp.content
+            with pin_ctx, self._client.stream(method, full_url, headers=fwd_headers, content=body) as resp:
+                declared_cl = resp.headers.get("content-length")
+                if declared_cl is not None:
+                    try:
+                        if int(declared_cl.strip()) > self.max_response_bytes:
+                            self._record_audit("DENY_RESPONSE_TOO_LARGE", method, full_url, 502, injected)
+                            return (
+                                502,
+                                {"Content-Type": "text/plain"},
+                                f"Upstream response exceeds maximum allowed size ({self.max_response_bytes} bytes)\n"
+                                .encode(),
+                            )
+                    except ValueError:
+                        pass
+
+                buf = bytearray()
+                for chunk in resp.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > self.max_response_bytes:
+                        self._record_audit("DENY_RESPONSE_TOO_LARGE", method, full_url, 502, injected)
+                        return (
+                            502,
+                            {"Content-Type": "text/plain"},
+                            f"Upstream response exceeds maximum allowed size ({self.max_response_bytes} bytes)\n"
+                            .encode(),
+                        )
+
+                status_code = resp.status_code
+                resp_headers = dict(resp.headers)
+                resp_body = bytes(buf)
+
+            self._record_audit("ALLOW", method, full_url, status_code, injected)
+            return status_code, resp_headers, resp_body
+        except SSRFBlockedError:
+            self._record_audit("DENY_SSRF", method, full_url, 403, False)
+            return 403, {"Content-Type": "text/plain"}, b"Blocked private/reserved destination\n"
         except httpx.HTTPError as exc:
             secrets = self.policy.collect_secret_values(self.host_env)
             safe_msg = redact_secrets(str(exc), secrets)

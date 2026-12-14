@@ -149,15 +149,15 @@ with AgentEgressProxy(policy=policy, audit_log_path="/tmp/egress.jsonl") as prox
 | **Credential Theft via Prompt Injection** | Real tokens reside solely in the host proxy's `host_env`; guest processes never observe real secrets in environment variables or audit logs. |
 | **302 / 307 Redirect Credential Bounce** | Upstream `httpx.Client` enforces `follow_redirects=False`; 3xx responses are returned raw to the client without forwarding injected headers to redirect targets. |
 | **Path-Prefix Traversal Bypass** | Iterative percent-decoding (up to 3 passes) rejects `..`, `.`, `%2e%2e`, `%252e%252e`, backslashes, and null bytes before evaluating `path_prefixes`. |
-| **SSRF (Loopback, RFC 1918, Cloud IMDS, CGNAT)** | Blocks `localhost`, `*.localhost`, `127.0.0.0/8`, all RFC 1918 private ranges (`10.0.0.0/8`, `172.16.0.0/12`, and `/16` private LAN blocks), `169.254.0.0/16` (IMDS), `100.64.0.0/10` (CGNAT), `0.0.0.0`, `::1`, and IPv4-mapped IPv6 (`::ffff:127.0.0.1`) by default even if listed in `allow`. |
+| **SSRF & DNS Rebinding (v0.2.0)** | Resolves and validates **every** A/AAAA record via `resolve_public_host_ips()`, **failing closed** on DNS errors, empty answers, split-answer DNS, `localhost`/`*.localhost`/`*.local`/`*.internal`/`metadata.google.internal`, `127.0.0.0/8`, RFC 1918 (`10/8`, `172.16/12`, `/16`), `169.254.0.0/16` (IMDS), `100.64.0.0/10` (CGNAT), `0.0.0.0`, `::1`, scoped link-local (`%`), and IPv4-mapped IPv6 (`::ffff:127.0.0.1`). A thread-safe `SSRFPinnedNetworkBackend` dials the pre-validated IP directly at `connect_tcp()` (preserving TLS SNI/X.509 hostname verification) and unconditionally blocks Unix domain sockets. |
 | **IOC Override & Fail-Closed Denylist** | Host, URL-prefix, and User-Agent IOC denylists execute before allow rules; an unreadable or malformed `--ioc-file` aborts startup with `ValueError`. |
-| **Request Smuggling & Memory Exhaustion** | Rejects duplicate, negative, or malformed `Content-Length`, rejects `Transfer-Encoding: chunked` without explicit length (`411`), and caps bodies at `10 MiB` (`413`). |
+| **Request Smuggling & Memory Exhaustion** | Rejects duplicate, negative, or malformed `Content-Length`, rejects `Transfer-Encoding: chunked` without explicit length (`411`), caps inbound request bodies at `10 MiB` (`413`), and streams upstream responses with a bounded `max_response_bytes` cap (`25 MiB` default, `--max-response-bytes`, `502` + `DENY_RESPONSE_TOO_LARGE` on declared or decompressed gzip-bomb overflow). |
 
 ### Deployment Model & Explicit Boundaries
 
 - **Network-Namespace Enforcement:** Setting `HTTP_PROXY` / `HTTPS_PROXY` is cooperative unless the sandboxed workload has **no direct outbound route** (e.g. a container or microVM whose only egress path is the host proxy socket/port). Pair `agent-egress-proxy` with container network isolation (`--network none` + host UDS/bridge proxy, or firewall egress drop rules) for hard kernel enforcement.
-- **DNS Rebinding Note:** SSRF IP validation performs pre-connect resolution via `socket.getaddrinfo`. High-assurance deployments should run the host proxy behind a trusted local resolver with DNS rebinding protection enabled.
-- **Minimal Trusted Computing Base:** Pure Python with only two runtime dependencies (`httpx` and `cryptography`) and under 600 lines of core proxy logic for straightforward security review.
+- **Socket-Layer DNS-Rebinding Immunity (v0.2.0):** `SSRFPinnedNetworkBackend` eliminates the `TTL=0` DNS-rebinding TOCTOU window by pinning TCP `connect()` to the exact IP validated before dispatch (`max_keepalive_connections=0`), while `httpcore` performs TLS SNI and certificate verification against the original DNS hostname.
+- **Minimal Trusted Computing Base:** Pure Python with only two runtime dependencies (`httpx` and `cryptography`) and a compact, single-module proxy core for straightforward security review.
 
 ---
 
@@ -168,7 +168,7 @@ pytest
 ruff check src tests
 ```
 
-The test suite executes real local HTTPS MITM tunnels, plain HTTP proxy dispatch, 302 redirect traps, double-encoded path-traversal bypasses, SSRF sweeps across private/CGNAT/IMDS/IPv6-mapped addresses, IOC denylist fail-closed checks, `Content-Length` smuggling bounds, and end-to-end CLI child-process environment isolation.
+The test suite executes real local HTTPS MITM tunnels, plain HTTP proxy dispatch, 302 redirect traps, double-encoded path-traversal bypasses, SSRF sweeps across private/CGNAT/IMDS/IPv6-mapped addresses, fail-closed DNS and split-answer DNS checks, `TTL=0` DNS-rebinding IP-pinning & Unix-socket denial proofs, declared & gzip-bomb upstream response-size caps, IOC denylist fail-closed checks, `Content-Length` smuggling bounds, and end-to-end CLI child-process environment isolation.
 
 ---
 

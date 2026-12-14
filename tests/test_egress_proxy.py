@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import gzip
 import http.server
 import ipaddress
 import json
@@ -17,6 +18,7 @@ import threading
 import unittest
 from pathlib import Path
 
+import httpcore
 import httpx
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -30,8 +32,11 @@ if _SRC_DIR not in sys.path:
 import agent_egress_proxy as ep  # noqa: E402
 from agent_egress_proxy.proxy import (  # noqa: E402
     MAX_BODY_BYTES,
+    SSRFBlockedError,
+    SSRFPinnedNetworkBackend,
     _is_private_or_reserved_host,
     _parse_bounded_content_length,
+    resolve_public_host_ips,
 )
 
 
@@ -91,6 +96,32 @@ class TestAgentEgressProxy(unittest.TestCase):
                     self.send_header("Location", "https://evil.example.invalid/steal")
                     self.send_header("Content-Length", "0")
                     self.end_headers()
+                    return
+                if self.path == "/api/gzip-ok":
+                    raw = gzip.compress(b"decoded-gzip-payload")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path == "/api/large-declared":
+                    raw = b"X" * 2048
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path == "/api/gzip-bomb":
+                    raw = gzip.compress(b"B" * 4096)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
                     return
                 payload = json.dumps({"ok": True, "auth": self.headers.get("Authorization", "")}).encode()
                 self.send_response(200)
@@ -461,6 +492,129 @@ class TestAgentEgressProxy(unittest.TestCase):
         self.assertEqual(lines[-1], "placeholder-github-token")
         self.assertNotIn(self.real_secret, res.stdout)
         self.assertNotIn(self.real_secret, res.stderr)
+
+    def test_dns_failure_and_split_answer_dns_fail_closed(self) -> None:
+        def failing_dns(host: str, port: int | None) -> list[str]:
+            raise OSError("temporary failure in name resolution")
+
+        # Fail closed on DNS lookup error (fixes v0.1.0 fail-open behavior)
+        with self.assertRaises(SSRFBlockedError):
+            resolve_public_host_ips("transient-error.example", 443, resolve_fn=failing_dns)
+        self.assertTrue(_is_private_or_reserved_host("transient-error.example", resolve_fn=failing_dns))
+
+        # Fail closed on empty DNS answer
+        with self.assertRaises(SSRFBlockedError):
+            resolve_public_host_ips("empty.example", 443, resolve_fn=lambda h, p: [])
+
+        # Fail closed on split-answer DNS (1 public + 1 loopback)
+        with self.assertRaises(SSRFBlockedError):
+            resolve_public_host_ips(
+                "split.attacker.example",
+                443,
+                resolve_fn=lambda h, p: ["93.184.216.34", "127.0.0.1"],
+            )
+
+        # Fail closed on internal hostnames and scoped link-local addresses
+        for bad_host in ("metadata.google.internal", "db.internal", "printer.local", "fe80::1%eth0"):
+            with self.assertRaises(SSRFBlockedError):
+                resolve_public_host_ips(bad_host, 443, resolve_fn=lambda h, p: ["93.184.216.34"])
+
+        # Dual-stack public host returns validated IPv4 first, then IPv6
+        ips = resolve_public_host_ips(
+            "dualstack.example",
+            443,
+            resolve_fn=lambda h, p: ["2606:4700:4700::1111", "1.1.1.1"],
+        )
+        self.assertEqual(ips, ["1.1.1.1", "2606:4700:4700::1111"])
+
+    def test_pinned_network_backend_defeats_ttl0_dns_rebinding_and_blocks_unix_sockets(self) -> None:
+        dialed: list[tuple[str, int]] = []
+
+        class _RecordingBackend(httpcore.NetworkBackend):
+            def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+                dialed.append((host, port))
+                return object()  # type: ignore[return-value]
+
+            def connect_unix_socket(self, path, timeout=None, socket_options=None):
+                raise AssertionError("unix socket must never be dialed")
+
+            def sleep(self, seconds):
+                return None
+
+        dns_calls = {"n": 0}
+
+        def rebinding_dns(host: str, port: int | None) -> list[str]:
+            dns_calls["n"] += 1
+            return ["93.184.216.34"] if dns_calls["n"] == 1 else ["127.0.0.1"]
+
+        backend = SSRFPinnedNetworkBackend(
+            allow_private_targets=False,
+            resolve_fn=rebinding_dns,
+            inner=_RecordingBackend(),
+        )
+
+        # First lookup validates public IP; pinned connect_tcp dials that exact IP with zero second lookup
+        validated = resolve_public_host_ips("rebind.example", 443, resolve_fn=rebinding_dns)
+        self.assertEqual(validated, ["93.184.216.34"])
+        with backend.pin_host("rebind.example", validated[0]):
+            backend.connect_tcp("rebind.example", 443)
+        self.assertEqual(dialed, [("93.184.216.34", 443)])
+        self.assertEqual(dns_calls["n"], 1)
+
+        # Unpinned call re-resolves and fails closed when DNS has rebound to 127.0.0.1
+        with self.assertRaises(SSRFBlockedError):
+            backend.connect_tcp("rebind.example", 443)
+
+        # Even if someone pins a private IP directly, connect_tcp refuses it
+        with backend.pin_host("evil.example", "127.0.0.1"), self.assertRaises(SSRFBlockedError):
+            backend.connect_tcp("evil.example", 443)
+
+        # Unix domain sockets are unconditionally blocked
+        with self.assertRaises(SSRFBlockedError):
+            backend.connect_unix_socket("/var/run/docker.sock")
+
+        # Strict proxy with failing/rebinding DNS rejects at dispatch with DENY_SSRF (403)
+        strict_policy = ep.EgressPolicy(
+            {"allow": [{"origin": "https://rebind-fail.example", "methods": ["GET"]}]}
+        )
+        with ep.AgentEgressProxy(
+            policy=strict_policy,
+            resolve_fn=lambda h, p: (_ for _ in ()).throw(OSError("NXDOMAIN")),
+        ) as strict_proxy:
+            code, _, body = strict_proxy._dispatch_upstream(
+                "https", "rebind-fail.example", 443, "GET", "/", {}, b""
+            )
+            self.assertEqual(code, 403)
+            self.assertIn(b"Blocked private/reserved destination", body)
+            self.assertEqual(strict_proxy.audit_events[-1]["action"], "DENY_SSRF")
+
+    def test_upstream_response_body_cap_and_gzip_relay(self) -> None:
+        with self.assertRaises(ValueError):
+            ep.AgentEgressProxy(policy=self.policy, max_response_bytes=0)
+
+        with ep.AgentEgressProxy(
+            policy=self.policy,
+            host_env={"GITHUB_TOKEN": self.real_secret},
+            upstream_ca_file=str(self.cert_path),
+            max_response_bytes=512,
+        ) as capped_proxy:
+            with httpx.Client(proxy=capped_proxy.proxy_url, follow_redirects=False, timeout=5.0) as client:
+                # 1. Valid gzip response below cap decodes & relays cleanly without double-decompression
+                r_gz = client.get(f"http://127.0.0.1:{self.http_port}/api/gzip-ok")
+                self.assertEqual(r_gz.status_code, 200)
+                self.assertEqual(r_gz.text, "decoded-gzip-payload")
+
+                # 2. Declared Content-Length exceeding max_response_bytes fails closed with 502
+                r_big = client.get(f"http://127.0.0.1:{self.http_port}/api/large-declared")
+                self.assertEqual(r_big.status_code, 502)
+                self.assertIn("exceeds maximum allowed size", r_big.text)
+                self.assertEqual(capped_proxy.audit_events[-1]["action"], "DENY_RESPONSE_TOO_LARGE")
+
+                # 3. Gzip bomb whose compressed Content-Length is small (<100 B) but decoded body >512 B fails closed
+                r_bomb = client.get(f"http://127.0.0.1:{self.http_port}/api/gzip-bomb")
+                self.assertEqual(r_bomb.status_code, 502)
+                self.assertIn("exceeds maximum allowed size", r_bomb.text)
+                self.assertEqual(capped_proxy.audit_events[-1]["action"], "DENY_RESPONSE_TOO_LARGE")
 
 
 if __name__ == "__main__":
