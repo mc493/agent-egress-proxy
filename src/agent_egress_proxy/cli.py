@@ -38,6 +38,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow loopback/RFC1918 targets (intended for local hermetic testing only)",
     )
     parser.add_argument(
+        "--unsafe-allow-non-loopback",
+        action="store_true",
+        help="Allow binding the unauthenticated listener to a non-loopback address (requires firewall/mTLS)",
+    )
+    parser.add_argument(
         "cmd",
         nargs=argparse.REMAINDER,
         help="Optional command to execute inside the sanitized proxy environment (pass after --)",
@@ -54,12 +59,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         allow_private_targets=args.allow_private_targets,
         ioc_path=args.ioc_file,
     )
+    if args.unsafe_allow_non_loopback:
+        print(
+            "[agent-egress-proxy] WARNING: --unsafe-allow-non-loopback enabled; "
+            "ensure strict firewall or mTLS isolation protects this listener.",
+            file=sys.stderr,
+            flush=True,
+        )
     with AgentEgressProxy(
         policy=policy,
         host=args.host,
         port=args.port,
         audit_log_path=args.audit_log,
         max_response_bytes=args.max_response_bytes,
+        allow_non_loopback=args.unsafe_allow_non_loopback,
     ) as proxy:
         print(
             f"[agent-egress-proxy] listening on {proxy.proxy_url} (ephemeral CA: {proxy.ca_cert_path})",

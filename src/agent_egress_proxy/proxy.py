@@ -46,7 +46,7 @@ import ssl
 import tempfile
 import threading
 import urllib.parse
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import httpcore
 import httpx
@@ -56,11 +56,33 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 MAX_LEAF_CACHE = 256
+MAX_HEADER_COUNT = 128
+MAX_DECODE_PASSES = 10
 MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB inbound request body safety cap
 MAX_RESPONSE_BYTES = 25 * 1024 * 1024  # 25 MiB upstream response body safety cap
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _BLOCKED_INTERNAL_SUFFIXES = (".localhost", ".local", ".internal")
 _BLOCKED_INTERNAL_HOSTS = frozenset({"localhost", "localhost.localdomain", "metadata.google.internal"})
+
+RESERVED_SANDBOX_ENV_KEYS = frozenset(
+    {
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+    }
+)
+_RESERVED_SANDBOX_ENV_LOWER = frozenset(k.lower() for k in RESERVED_SANDBOX_ENV_KEYS)
+_VALID_METHOD_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
 
 
 class SSRFBlockedError(ValueError):
@@ -105,19 +127,22 @@ def _parse_origin(origin_url: str) -> Tuple[str, str, int]:
 def _canonicalize_and_validate_path(path: str) -> Optional[str]:
     """Validates request path against null-byte, backslash, and traversal bypasses.
 
-    Returns the normalized raw path (without query string) when safe, or
-    ``None`` if the path attempts directory traversal or unsafe encoding.
+    Iteratively percent-decodes up to ``MAX_DECODE_PASSES`` passes until
+    convergence, failing closed (returning ``None``) on non-converging multi-encoded
+    payloads, dot-segments (``.``, ``..``), backslashes, or null bytes.
     """
     raw_clean = path.split("?", 1)[0] or "/"
     if not raw_clean.startswith("/"):
         return None
     if "\x00" in raw_clean or "\\" in raw_clean:
         return None
+    for seg in raw_clean.split("/"):
+        if seg in (".", ".."):
+            return None
 
-    # Iteratively percent-decode to detect single- and double-encoded traversal
-    # payloads (e.g. %2e%2e, %252e%252e, %5c, %00).
     decoded = raw_clean
-    for _ in range(3):
+    converged = False
+    for _ in range(MAX_DECODE_PASSES):
         nxt = urllib.parse.unquote(decoded)
         if "\x00" in nxt or "\\" in nxt:
             return None
@@ -125,14 +150,34 @@ def _canonicalize_and_validate_path(path: str) -> Optional[str]:
             if seg in (".", ".."):
                 return None
         if nxt == decoded:
+            converged = True
             break
         decoded = nxt
 
-    for seg in raw_clean.split("/"):
-        if seg in (".", ".."):
-            return None
+    if not converged and urllib.parse.unquote(decoded) != decoded:
+        return None
 
     return decoded
+
+
+def _path_matches_prefix(path: str, prefix: str) -> bool:
+    """Enforces path-segment boundary matching so ``/repos`` never matches ``/repository-private``."""
+    if prefix == "/":
+        return path.startswith("/")
+    if prefix.endswith("/"):
+        return path.startswith(prefix)
+    return path == prefix or path.startswith(f"{prefix}/")
+
+
+def _is_loopback_bind_host(host: str) -> bool:
+    """Returns True only if host is ``localhost`` or a loopback IP literal (127.0.0.0/8, ::1)."""
+    clean = host.strip("[]").strip().lower().rstrip(".")
+    if clean == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(clean).is_loopback
+    except ValueError:
+        return False
 
 
 def _is_private_or_reserved_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -335,11 +380,39 @@ class _SSRFPinnedTransport(httpx.HTTPTransport):
         )
 
 
-def _parse_bounded_content_length(headers: Dict[str, str]) -> Tuple[int, Optional[Tuple[int, str]]]:
-    """Parses Content-Length case-insensitively and enforces MAX_BODY_BYTES."""
+def _iter_header_pairs(
+    headers: Union[Sequence[Tuple[str, str]], Dict[str, str]],
+) -> List[Tuple[str, str]]:
+    """Normalizes dict or ordered multi-value header pairs into a list of (name, value) tuples."""
+    if isinstance(headers, dict):
+        return list(headers.items())
+    return [(str(k), str(v)) for k, v in headers]
+
+
+def _parse_bounded_content_length(
+    headers: Union[Sequence[Tuple[str, str]], Dict[str, str]],
+) -> Tuple[int, Optional[Tuple[int, str]]]:
+    """Validates HTTP request framing on ordered multi-value headers (RFC 9112 smuggling defense).
+
+    Rejects:
+      - Excess header counts (> MAX_HEADER_COUNT, 431)
+      - Duplicate Content-Length headers regardless of casing (400)
+      - Comma-delimited Content-Length lists or non-digit values (400)
+      - Combined Transfer-Encoding + Content-Length (CL.TE / TE.CL smuggling, 400)
+      - Any unsupported Transfer-Encoding header (411)
+      - Oversized bodies (> MAX_BODY_BYTES, 413)
+    """
+    pairs = _iter_header_pairs(headers)
+    if len(pairs) > MAX_HEADER_COUNT:
+        return 0, (431, f"Too many request headers (max {MAX_HEADER_COUNT})\n")
+
     cl_val: Optional[str] = None
     has_transfer_encoding = False
-    for k, v in headers.items():
+    for k, v in pairs:
+        if not k or any(ch in k for ch in (" ", "\t", "\r", "\n", "\x00")):
+            return 0, (400, "Malformed HTTP header name rejected\n")
+        if any(ch in v for ch in ("\r", "\n", "\x00")):
+            return 0, (400, "Malformed HTTP header value rejected\n")
         kl = k.lower()
         if kl == "content-length":
             if cl_val is not None:
@@ -348,51 +421,100 @@ def _parse_bounded_content_length(headers: Dict[str, str]) -> Tuple[int, Optiona
         elif kl == "transfer-encoding":
             has_transfer_encoding = True
 
+    if has_transfer_encoding:
+        if cl_val is not None:
+            return 0, (400, "Ambiguous Transfer-Encoding with Content-Length rejected\n")
+        return 0, (411, "Transfer-Encoding is not supported; explicit Content-Length required\n")
+
     if cl_val is None:
-        if has_transfer_encoding:
-            return 0, (411, "Chunked request transfer encoding requires explicit Content-Length\n")
         return 0, None
 
-    try:
-        nbytes = int(cl_val)
-    except ValueError:
-        return 0, (400, "Malformed Content-Length header\n")
-    if nbytes < 0:
+    if "," in cl_val:
+        return 0, (400, "Multiple Content-Length values rejected\n")
+    if cl_val.startswith("-"):
         return 0, (400, "Negative Content-Length header rejected\n")
+    if not cl_val.isascii() or not cl_val.isdigit():
+        return 0, (400, "Malformed Content-Length header\n")
+
+    nbytes = int(cl_val)
     if nbytes > MAX_BODY_BYTES:
         return 0, (413, f"Request body exceeds maximum allowed size ({MAX_BODY_BYTES} bytes)\n")
     return nbytes, None
 
 
 class EgressRule:
-    """Single allowlisted ``(origin, methods, path_prefixes, credential)`` rule."""
+    """Single allowlisted ``(origin, methods, path_prefixes, credential)`` rule (fail-closed schema)."""
 
     def __init__(self, raw: Dict[str, Any]):
         if not isinstance(raw, dict):
             raise ValueError("Allow rule must be a JSON object")
-        origin_raw = str(raw.get("origin", "")).strip()
-        self.scheme, self.host, self.port = _parse_origin(origin_raw)
+        origin_raw = raw.get("origin")
+        if not isinstance(origin_raw, str) or not origin_raw.strip():
+            raise ValueError("Allow rule 'origin' must be a non-empty string")
+        self.scheme, self.host, self.port = _parse_origin(origin_raw.strip())
         self.origin = _normalize_origin(self.scheme, self.host, self.port)
 
-        methods = raw.get("methods", ["GET"])
-        if not isinstance(methods, list) or not methods:
-            methods = ["GET"]
-        self.methods = {str(m).upper().strip() for m in methods if str(m).strip()}
+        if "methods" in raw:
+            methods = raw["methods"]
+            if not isinstance(methods, list) or not methods:
+                raise ValueError("Allow rule 'methods' must be a non-empty list of HTTP method strings")
+            parsed_methods = set()
+            for m in methods:
+                if not isinstance(m, str) or not m.strip():
+                    raise ValueError(f"Invalid HTTP method entry in rule: {m!r}")
+                mu = m.strip().upper()
+                if not set(mu).issubset(_VALID_METHOD_CHARS):
+                    raise ValueError(f"Invalid HTTP method token in rule: {m!r}")
+                parsed_methods.add(mu)
+            self.methods = parsed_methods
+        else:
+            self.methods = {"GET"}
 
-        prefixes = raw.get("path_prefixes", raw.get("pathPrefixes", []))
-        if isinstance(prefixes, list):
-            self.path_prefixes = [str(p) for p in prefixes if str(p)]
+        has_snake_pfx = "path_prefixes" in raw
+        has_camel_pfx = "pathPrefixes" in raw
+        if has_snake_pfx or has_camel_pfx:
+            prefixes = raw["path_prefixes"] if has_snake_pfx else raw["pathPrefixes"]
+            if not isinstance(prefixes, list):
+                raise ValueError("Allow rule 'path_prefixes' must be a list of strings")
+            validated_prefixes: List[str] = []
+            for p in prefixes:
+                if not isinstance(p, str) or not p.startswith("/"):
+                    raise ValueError(f"Allow rule path prefix must be a string starting with '/': {p!r}")
+                if any(ch in p for ch in ("?", "#", "\\", "\x00")) or _canonicalize_and_validate_path(p) is None:
+                    raise ValueError(f"Malformed or unsafe path prefix in rule: {p!r}")
+                validated_prefixes.append(p)
+            self.path_prefixes = validated_prefixes
         else:
             self.path_prefixes = []
 
-        cred = raw.get("credential")
-        self.credential: Optional[Dict[str, str]] = None
-        if isinstance(cred, dict) and cred.get("header") and (cred.get("secret_env") or cred.get("secretEnv")):
+        self.credential: Optional[Dict[str, Any]] = None
+        if "credential" in raw and raw["credential"] is not None:
+            cred = raw["credential"]
+            if not isinstance(cred, dict):
+                raise ValueError("Allow rule 'credential' must be a JSON object")
+            header_name = cred.get("header")
+            secret_env = cred.get("secret_env") if "secret_env" in cred else cred.get("secretEnv")
+            placeholder = cred.get("placeholder")
+            prefix = cred.get("prefix", "")
+            allow_sub = cred.get("allow_substring", cred.get("allowSubstring", False))
+
+            if not isinstance(header_name, str) or not header_name.strip():
+                raise ValueError("credential.header must be a non-empty string")
+            if not isinstance(secret_env, str) or not secret_env.strip():
+                raise ValueError("credential.secret_env must be a non-empty string")
+            if not isinstance(placeholder, str) or not placeholder:
+                raise ValueError("credential.placeholder must be a non-empty string")
+            if not isinstance(prefix, str):
+                raise ValueError("credential.prefix must be a string")
+            if not isinstance(allow_sub, bool):
+                raise ValueError("credential.allow_substring must be a boolean")
+
             self.credential = {
-                "header": str(cred["header"]).strip(),
-                "placeholder": str(cred.get("placeholder", "")),
-                "secret_env": str(cred.get("secret_env") or cred.get("secretEnv")).strip(),
-                "prefix": str(cred.get("prefix", "")),
+                "header": header_name.strip(),
+                "placeholder": placeholder,
+                "secret_env": secret_env.strip(),
+                "prefix": prefix,
+                "allow_substring": allow_sub,
             }
 
     def matches_host_port(self, scheme: str, host: str, port: int) -> bool:
@@ -413,7 +535,7 @@ class EgressRule:
         if self.path_prefixes:
             raw_clean = path.split("?", 1)[0] or "/"
             if not any(
-                decoded_path.startswith(pfx) and raw_clean.startswith(pfx)
+                _path_matches_prefix(decoded_path, pfx) and _path_matches_prefix(raw_clean, pfx)
                 for pfx in self.path_prefixes
             ):
                 return False
@@ -452,37 +574,61 @@ class EgressPolicy:
         allow_private_targets: bool = False,
         ioc_path: Optional[str] = None,
     ):
-        cfg = config if isinstance(config, dict) else {}
-        self.allow_private_targets = bool(cfg.get("allow_private_targets", allow_private_targets))
-        self.rules: List[EgressRule] = []
-        for raw_rule in cfg.get("allow", []):
-            self.rules.append(EgressRule(raw_rule))
+        if config is not None and not isinstance(config, dict):
+            raise ValueError("Proxy policy config must be a JSON object")
+        cfg = config if config is not None else {}
 
-        raw_guest_env = cfg.get("guest_env", cfg.get("guestEnv", {}))
-        self.guest_env: Dict[str, str] = (
-            {str(k): str(v) for k, v in raw_guest_env.items()}
-            if isinstance(raw_guest_env, dict)
-            else {}
-        )
+        if "allow_private_targets" in cfg:
+            if not isinstance(cfg["allow_private_targets"], bool):
+                raise ValueError("Policy 'allow_private_targets' must be a boolean")
+            self.allow_private_targets = cfg["allow_private_targets"]
+        else:
+            self.allow_private_targets = bool(allow_private_targets)
 
-        raw_strip_env = cfg.get("strip_env", cfg.get("stripEnv", []))
-        self.strip_env: List[str] = (
-            [str(k).strip() for k in raw_strip_env if str(k).strip()]
-            if isinstance(raw_strip_env, list)
-            else []
-        )
+        raw_allow = cfg.get("allow", [])
+        if not isinstance(raw_allow, list):
+            raise ValueError("Policy 'allow' must be a list of allow rule objects")
+        self.rules: List[EgressRule] = [EgressRule(raw_rule) for raw_rule in raw_allow]
+
+        has_snake_ge = "guest_env" in cfg
+        has_camel_ge = "guestEnv" in cfg
+        raw_guest_env = cfg["guest_env"] if has_snake_ge else (cfg["guestEnv"] if has_camel_ge else {})
+        if not isinstance(raw_guest_env, dict):
+            raise ValueError("Policy 'guest_env' must be a JSON object")
+        self.guest_env: Dict[str, str] = {}
+        for k, v in raw_guest_env.items():
+            if not isinstance(k, str) or not k.strip() or not isinstance(v, str):
+                raise ValueError(f"Policy 'guest_env' entries must be string key/value pairs: {k!r}")
+            if k.strip().lower() in _RESERVED_SANDBOX_ENV_LOWER:
+                raise ValueError(f"Policy 'guest_env' cannot override reserved security variable: {k!r}")
+            self.guest_env[k] = v
+
+        has_snake_se = "strip_env" in cfg
+        has_camel_se = "stripEnv" in cfg
+        raw_strip_env = cfg["strip_env"] if has_snake_se else (cfg["stripEnv"] if has_camel_se else [])
+        if not isinstance(raw_strip_env, list) or not all(isinstance(k, str) and k.strip() for k in raw_strip_env):
+            raise ValueError("Policy 'strip_env' must be a list of non-empty strings")
+        self.strip_env: List[str] = [k.strip() for k in raw_strip_env]
+
+        for field_name in ("blocked_url_prefixes", "blocked_hosts", "blocked_user_agents"):
+            if field_name in cfg and (
+                not isinstance(cfg[field_name], list) or not all(isinstance(x, str) for x in cfg[field_name])
+            ):
+                raise ValueError(f"Policy '{field_name}' must be a list of strings")
 
         effective_ioc_path = cfg.get("ioc_path", ioc_path)
+        if effective_ioc_path is not None and not isinstance(effective_ioc_path, str):
+            raise ValueError("Policy 'ioc_path' must be a string path")
         iocs = _load_ioc_denylist(effective_ioc_path)
         self.blocked_url_prefixes: List[str] = sorted(
             set(iocs["url_prefixes"])
-            | {str(u).strip().lower() for u in cfg.get("blocked_url_prefixes", []) if str(u).strip()}
+            | {u.strip().lower() for u in cfg.get("blocked_url_prefixes", []) if u.strip()}
         )
         self.blocked_hosts: set[str] = set(iocs["hosts"]) | {
-            str(h).strip().lower() for h in cfg.get("blocked_hosts", []) if str(h).strip()
+            h.strip().lower() for h in cfg.get("blocked_hosts", []) if h.strip()
         }
         self.blocked_user_agents: set[str] = set(iocs["user_agents"]) | {
-            str(ua).strip().lower() for ua in cfg.get("blocked_user_agents", []) if str(ua).strip()
+            ua.strip().lower() for ua in cfg.get("blocked_user_agents", []) if ua.strip()
         }
 
     @classmethod
@@ -502,10 +648,10 @@ class EgressPolicy:
         self,
         url: str,
         host: str,
-        headers: Optional[Dict[str, str]] = None,
+        headers: Optional[Union[Sequence[Tuple[str, str]], Dict[str, str]]] = None,
     ) -> Optional[str]:
         """Returns IOC match reason if destination or headers match a threat indicator."""
-        clean_host = host.strip("[]").lower()
+        clean_host = host.strip("[]").lower().rstrip(".")
         if clean_host in self.blocked_hosts:
             return f"blocked_host:{clean_host}"
         clean_url = url.lower()
@@ -513,7 +659,7 @@ class EgressPolicy:
             if clean_url.startswith(prefix):
                 return f"blocked_url_prefix:{prefix}"
         if headers and self.blocked_user_agents:
-            for k, v in headers.items():
+            for k, v in _iter_header_pairs(headers):
                 if k.lower() == "user-agent":
                     ua = str(v).strip().lower()
                     if any(bad_ua in ua for bad_ua in self.blocked_user_agents):
@@ -679,27 +825,26 @@ def substitute_credential_headers(
         return updated, False
 
     target_hdr = rule.credential["header"]
-    placeholder = rule.credential["placeholder"]
+    placeholder = rule.credential.get("placeholder", "")
     secret_env = rule.credential["secret_env"]
-    prefix = rule.credential["prefix"]
+    prefix = rule.credential.get("prefix", "")
+    allow_substring = bool(rule.credential.get("allow_substring", False))
+
+    if not placeholder:
+        return updated, False
 
     secret_val = env.get(secret_env, "")
     if not secret_val:
         return updated, False
 
-    matched_key = None
-    for k in updated:
-        if k.lower() == target_hdr.lower():
-            matched_key = k
-            break
-
-    if matched_key is None:
+    matched_keys = [k for k in updated if k.lower() == target_hdr.lower()]
+    if len(matched_keys) != 1:
         return updated, False
+    matched_key = matched_keys[0]
 
     guest_val = updated[matched_key]
-    if placeholder and not hmac.compare_digest(guest_val.encode("utf-8"), placeholder.encode("utf-8")):
-        # Support substring replacement when the header embeds a placeholder after a scheme prefix.
-        if placeholder in guest_val:
+    if not hmac.compare_digest(guest_val.encode("utf-8"), placeholder.encode("utf-8")):
+        if allow_substring and placeholder in guest_val:
             updated[matched_key] = guest_val.replace(placeholder, secret_val)
             return updated, True
         return updated, False
@@ -719,8 +864,9 @@ def build_sandbox_env(
 ) -> Dict[str, str]:
     """Builds a sanitized child environment for sandboxed agent execution.
 
-    Strips sensitive host environment variables, injects proxy and ephemeral CA
-    environment variables, and exposes only placeholder ``guest_env`` entries.
+    Strips sensitive host environment variables, exposes non-reserved
+    ``guest_env`` placeholder entries, and applies mandatory proxy and CA
+    settings last so guest entries can never weaken proxy interception.
     """
     src = dict(base_env if base_env is not None else os.environ)
     strip_keys = set(SENSITIVE_HOST_ENV_KEYS) | set(policy.strip_env)
@@ -730,6 +876,12 @@ def build_sandbox_env(
     for key in strip_keys:
         src.pop(key, None)
 
+    for gk, gv in policy.guest_env.items():
+        if gk.strip().lower() in _RESERVED_SANDBOX_ENV_LOWER:
+            continue
+        src[gk] = gv
+
+    # Apply mandatory proxy and ephemeral CA settings strictly AFTER guest_env
     src.update(
         {
             "HTTP_PROXY": proxy_url,
@@ -742,10 +894,10 @@ def build_sandbox_env(
             "no_proxy": "",
             "SSL_CERT_FILE": ca_cert_path,
             "REQUESTS_CA_BUNDLE": ca_cert_path,
+            "CURL_CA_BUNDLE": ca_cert_path,
             "NODE_EXTRA_CA_CERTS": ca_cert_path,
         }
     )
-    src.update(policy.guest_env)
     return src
 
 
@@ -768,9 +920,15 @@ class AgentEgressProxy:
         timeout: float = 20.0,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
         resolve_fn: Optional[Callable[[str, Optional[int]], List[str]]] = None,
+        allow_non_loopback: bool = False,
     ):
         if max_response_bytes <= 0:
             raise ValueError("max_response_bytes must be a positive integer")
+        if not allow_non_loopback and not _is_loopback_bind_host(host):
+            raise ValueError(
+                f"Refusing to bind unauthenticated proxy to non-loopback address {host!r}; "
+                "pass allow_non_loopback=True only behind strict firewall or mTLS isolation"
+            )
         self.policy = policy
         self.host = host
         self.host_env = dict(host_env) if host_env is not None else dict(os.environ)
@@ -877,15 +1035,15 @@ class AgentEgressProxy:
                 if parsed.query:
                     req_path = f"{req_path}?{parsed.query}"
 
-                hdrs = {k: v for k, v in self.headers.items()}
-                nbytes, err = _parse_bounded_content_length(hdrs)
+                raw_headers = list(self.headers.items())
+                nbytes, err = _parse_bounded_content_length(raw_headers)
                 if err is not None:
                     self._send_text(err[0], err[1])
                     return
                 body = self.rfile.read(nbytes) if nbytes > 0 else b""
 
                 code, resp_hdrs, resp_body = proxy_ref._dispatch_upstream(
-                    scheme, thost, tport, self.command, req_path, hdrs, body
+                    scheme, thost, tport, self.command, req_path, raw_headers, body
                 )
                 self.send_response(code)
                 for k, v in resp_hdrs.items():
@@ -970,12 +1128,13 @@ class AgentEgressProxy:
         port: int,
         method: str,
         path: str,
-        headers: Dict[str, str],
+        headers: Union[Sequence[Tuple[str, str]], Dict[str, str]],
         body: bytes,
     ) -> Tuple[int, Dict[str, str], bytes]:
         origin = _normalize_origin(scheme, host, port)
         full_url = f"{origin}{path}"
-        ioc_reason = self.policy.match_ioc_block(full_url, host, headers)
+        header_pairs = _iter_header_pairs(headers)
+        ioc_reason = self.policy.match_ioc_block(full_url, host, header_pairs)
         if ioc_reason is not None:
             self._record_audit("DENY_IOC", method, full_url, 403, False)
             return 403, {"Content-Type": "text/plain"}, f"Blocked by IOC denylist: {ioc_reason}\n".encode()
@@ -984,6 +1143,14 @@ class AgentEgressProxy:
         if rule is None:
             self._record_audit("DENY", method, full_url, 403, False)
             return 403, {"Content-Type": "text/plain"}, f"Blocked by egress policy: {method} {origin}{path}\n".encode()
+
+        # Reject duplicate target credential headers before substitution to prevent header confusion
+        if rule.credential:
+            cred_hdr_lower = rule.credential["header"].lower()
+            cred_matches = [k for k, _ in header_pairs if k.lower() == cred_hdr_lower]
+            if len(cred_matches) > 1:
+                self._record_audit("DENY_MALFORMED_HEADERS", method, full_url, 400, False)
+                return 400, {"Content-Type": "text/plain"}, b"Duplicate credential header rejected\n"
 
         pinned_ip: Optional[str] = None
         if not self.policy.allow_private_targets:
@@ -994,11 +1161,17 @@ class AgentEgressProxy:
                 self._record_audit("DENY_SSRF", method, full_url, 403, False)
                 return 403, {"Content-Type": "text/plain"}, b"Blocked private/reserved destination\n"
 
-        fwd_headers = {
-            k: v
-            for k, v in headers.items()
-            if k.lower() not in ("proxy-connection", "proxy-authorization", "host", "content-length", "connection")
-        }
+        fwd_headers: Dict[str, str] = {}
+        for k, v in header_pairs:
+            if k.lower() not in (
+                "proxy-connection",
+                "proxy-authorization",
+                "host",
+                "content-length",
+                "transfer-encoding",
+                "connection",
+            ):
+                fwd_headers[k] = v
         fwd_headers, injected = substitute_credential_headers(fwd_headers, rule, host_env=self.host_env)
 
         pin_ctx = (
@@ -1061,16 +1234,25 @@ class AgentEgressProxy:
                 return
             method, path = parts[0].upper(), parts[1]
 
-            headers: Dict[str, str] = {}
+            raw_headers: List[Tuple[str, str]] = []
+            framing_err: Optional[Tuple[int, str]] = None
             while True:
                 hline = rfile.readline(65536).decode("latin-1")
                 if not hline or hline in ("\r\n", "\n"):
                     break
-                if ":" in hline:
-                    k, v = hline.split(":", 1)
-                    headers[k.strip()] = v.strip()
+                if ":" not in hline:
+                    framing_err = (400, "Malformed HTTP header line rejected\n")
+                    break
+                if len(raw_headers) >= MAX_HEADER_COUNT:
+                    framing_err = (431, f"Too many request headers (max {MAX_HEADER_COUNT})\n")
+                    break
+                k, v = hline.split(":", 1)
+                raw_headers.append((k.strip(), v.strip()))
 
-            nbytes, err = _parse_bounded_content_length(headers)
+            if framing_err is not None:
+                nbytes, err = 0, framing_err
+            else:
+                nbytes, err = _parse_bounded_content_length(raw_headers)
             if err is not None:
                 err_code, err_msg = err
                 err_raw = err_msg.encode("utf-8")
@@ -1088,7 +1270,7 @@ class AgentEgressProxy:
             body = rfile.read(nbytes) if nbytes > 0 else b""
 
             code, resp_hdrs, resp_body = self._dispatch_upstream(
-                "https", host, port, method, path, headers, body
+                "https", host, port, method, path, raw_headers, body
             )
             reason = http.HTTPStatus(code).phrase if code in http.HTTPStatus._value2member_map_ else "OK"
             wfile.write(f"HTTP/1.1 {code} {reason}\r\n".encode("latin-1"))

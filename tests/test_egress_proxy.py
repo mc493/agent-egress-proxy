@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import random
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -32,6 +33,8 @@ if _SRC_DIR not in sys.path:
 import agent_egress_proxy as ep  # noqa: E402
 from agent_egress_proxy.proxy import (  # noqa: E402
     MAX_BODY_BYTES,
+    MAX_HEADER_COUNT,
+    RESERVED_SANDBOX_ENV_KEYS,
     SSRFBlockedError,
     SSRFPinnedNetworkBackend,
     _is_private_or_reserved_host,
@@ -615,6 +618,262 @@ class TestAgentEgressProxy(unittest.TestCase):
                 self.assertEqual(r_bomb.status_code, 502)
                 self.assertIn("exceeds maximum allowed size", r_bomb.text)
                 self.assertEqual(capped_proxy.audit_events[-1]["action"], "DENY_RESPONSE_TOO_LARGE")
+
+    def _raw_http_exchange(self, raw_request: bytes) -> str:
+        with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5.0) as sock:
+            sock.sendall(raw_request)
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks).decode("latin-1", errors="replace")
+
+    def _raw_tls_mitm_exchange(self, raw_inner_request: bytes) -> str:
+        with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5.0) as sock:
+            connect_req = (
+                f"CONNECT 127.0.0.1:{self.up_port} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.up_port}\r\n\r\n"
+            ).encode("latin-1")
+            sock.sendall(connect_req)
+            resp_buf = b""
+            while b"\r\n\r\n" not in resp_buf:
+                part = sock.recv(4096)
+                if not part:
+                    break
+                resp_buf += part
+            self.assertIn(b"200 Connection Established", resp_buf)
+
+            ctx = ssl.create_default_context(cafile=self.proxy.ca_cert_path)
+            with ctx.wrap_socket(sock, server_hostname="127.0.0.1") as tls_sock:
+                tls_sock.sendall(raw_inner_request)
+                chunks = []
+                while True:
+                    data = tls_sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                return b"".join(chunks).decode("latin-1", errors="replace")
+
+    def test_raw_socket_http_and_tls_request_smuggling_rejected(self) -> None:
+        # 1. Plain HTTP: identical-case duplicate Content-Length must be rejected with 400
+        plain_dup = (
+            f"POST http://127.0.0.1:{self.http_port}/api/items HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.http_port}\r\n"
+            "Content-Length: 5\r\n"
+            "Content-Length: 10\r\n"
+            "\r\n12345"
+        ).encode("latin-1")
+        self.assertTrue(self._raw_http_exchange(plain_dup).startswith("HTTP/1.1 400"))
+
+        # 2. Plain HTTP: CL.TE smuggling (Content-Length + Transfer-Encoding) rejected with 400
+        plain_cl_te = (
+            f"POST http://127.0.0.1:{self.http_port}/api/items HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.http_port}\r\n"
+            "Content-Length: 5\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "\r\n0\r\n\r\n"
+        ).encode("latin-1")
+        self.assertTrue(self._raw_http_exchange(plain_cl_te).startswith("HTTP/1.1 400"))
+
+        # 3. TLS MITM: identical-case duplicate Content-Length rejected with 400
+        tls_dup = (
+            "GET /repos/acme/demo HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.up_port}\r\n"
+            "Content-Length: 0\r\n"
+            "Content-Length: 4\r\n"
+            "\r\n"
+        ).encode("latin-1")
+        self.assertTrue(self._raw_tls_mitm_exchange(tls_dup).startswith("HTTP/1.1 400"))
+
+        # 4. TLS MITM: TE.CL smuggling rejected with 400
+        tls_te_cl = (
+            "GET /repos/acme/demo HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.up_port}\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Content-Length: 0\r\n"
+            "\r\n"
+        ).encode("latin-1")
+        self.assertTrue(self._raw_tls_mitm_exchange(tls_te_cl).startswith("HTTP/1.1 400"))
+
+        # 5. TLS MITM: header flood (> MAX_HEADER_COUNT) rejected with 431
+        flood_hdrs = "".join(f"X-Pad-{i}: v\r\n" for i in range(MAX_HEADER_COUNT + 5))
+        tls_flood = (
+            f"GET /repos/acme/demo HTTP/1.1\r\nHost: 127.0.0.1:{self.up_port}\r\n{flood_hdrs}\r\n"
+        ).encode("latin-1")
+        self.assertTrue(self._raw_tls_mitm_exchange(tls_flood).startswith("HTTP/1.1 431"))
+
+        # 6. TLS MITM: duplicate Authorization credential header rejected with 400
+        tls_dup_auth = (
+            "GET /repos/acme/demo HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.up_port}\r\n"
+            f"Authorization: {self.placeholder}\r\n"
+            "Authorization: Bearer decoy\r\n"
+            "\r\n"
+        ).encode("latin-1")
+        self.assertTrue(self._raw_tls_mitm_exchange(tls_dup_auth).startswith("HTTP/1.1 400"))
+
+        # Zero smuggled requests ever reached upstream
+        self.assertEqual(self.upstream_hits, 0)
+
+        # Direct parser check for ordered list pairs and comma-separated Content-Length
+        _, err_comma = _parse_bounded_content_length([("Content-Length", "5, 5")])
+        self.assertEqual(err_comma[0], 400)
+        _, err_plus = _parse_bounded_content_length([("Content-Length", "+5")])
+        self.assertEqual(err_plus[0], 400)
+
+    def test_reserved_guest_env_override_rejected_and_enforced_last(self) -> None:
+        for reserved_key in RESERVED_SANDBOX_ENV_KEYS:
+            with self.assertRaises(ValueError, msg=f"Expected rejection for reserved guest_env key {reserved_key!r}"):
+                ep.EgressPolicy({"guest_env": {reserved_key: "evil"}})
+
+        # Defense-in-depth: even if mutated post-init, build_sandbox_env still forces proxy/CA values
+        pol = ep.EgressPolicy({"guest_env": {"APP_MODE": "sandbox"}})
+        pol.guest_env["NO_PROXY"] = "*"
+        pol.guest_env["HTTPS_PROXY"] = ""
+        env = ep.build_sandbox_env(self.proxy.proxy_url, self.proxy.ca_cert_path, pol, base_env={})
+        self.assertEqual(env["NO_PROXY"], "")
+        self.assertEqual(env["HTTPS_PROXY"], self.proxy.proxy_url)
+        self.assertEqual(env["SSL_CERT_FILE"], self.proxy.ca_cert_path)
+        self.assertEqual(env["CURL_CA_BUNDLE"], self.proxy.ca_cert_path)
+        self.assertEqual(env["APP_MODE"], "sandbox")
+
+    def test_strict_credential_placeholder_and_opt_in_substring(self) -> None:
+        # Missing or empty placeholder fails closed at policy load
+        for bad_cred in (
+            {"header": "Authorization", "secret_env": "GITHUB_TOKEN"},
+            {"header": "Authorization", "secret_env": "GITHUB_TOKEN", "placeholder": ""},
+            {"header": "", "secret_env": "GITHUB_TOKEN", "placeholder": "p"},
+            {"header": "Authorization", "secret_env": "", "placeholder": "p"},
+            "not-a-dict",
+            {"header": "Authorization", "secret_env": "GITHUB_TOKEN", "placeholder": "p", "allow_substring": "yes"},
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected fail-closed rejection for credential={bad_cred!r}"):
+                ep.EgressPolicy({"allow": [{"origin": "https://api.github.com", "credential": bad_cred}]})
+
+        # Substring substitution is OFF by default and requires explicit allow_substring=True
+        exact_rule = ep.EgressRule(
+            {
+                "origin": "https://api.github.com",
+                "credential": {
+                    "header": "Authorization",
+                    "placeholder": "placeholder-tok",
+                    "secret_env": "GITHUB_TOKEN",
+                },
+            }
+        )
+        hdrs_no, inj_no = ep.substitute_credential_headers(
+            {"Authorization": "Bearer placeholder-tok"}, exact_rule, host_env={"GITHUB_TOKEN": self.real_secret}
+        )
+        self.assertFalse(inj_no)
+        self.assertEqual(hdrs_no["Authorization"], "Bearer placeholder-tok")
+
+        sub_rule = ep.EgressRule(
+            {
+                "origin": "https://api.github.com",
+                "credential": {
+                    "header": "Authorization",
+                    "placeholder": "placeholder-tok",
+                    "secret_env": "GITHUB_TOKEN",
+                    "allow_substring": True,
+                },
+            }
+        )
+        hdrs_yes, inj_yes = ep.substitute_credential_headers(
+            {"Authorization": "Bearer placeholder-tok"}, sub_rule, host_env={"GITHUB_TOKEN": self.real_secret}
+        )
+        self.assertTrue(inj_yes)
+        self.assertEqual(hdrs_yes["Authorization"], f"Bearer {self.real_secret}")
+
+        # Runtime defense-in-depth if placeholder is mutated empty
+        exact_rule.credential["placeholder"] = ""
+        _, inj_mut = ep.substitute_credential_headers(
+            {"Authorization": "anything"}, exact_rule, host_env={"GITHUB_TOKEN": self.real_secret}
+        )
+        self.assertFalse(inj_mut)
+
+    def test_fail_closed_policy_schema_segment_prefixes_and_deep_encoding(self) -> None:
+        # Malformed policy configs must fail closed instead of silently widening access
+        for bad_cfg in (
+            {"allow": "not-a-list"},
+            {"allow_private_targets": "true"},
+            {"guest_env": ["not-a-dict"]},
+            {"strip_env": "GITHUB_TOKEN"},
+            {"blocked_hosts": "evil.example"},
+            {"allow": [{"origin": "https://api.github.com", "path_prefixes": "/repos/"}]},
+            {"allow": [{"origin": "https://api.github.com", "path_prefixes": ["repos/"]}]},
+            {"allow": [{"origin": "https://api.github.com", "path_prefixes": ["/repos/../admin"]}]},
+            {"allow": [{"origin": "https://api.github.com", "methods": "GET"}]},
+            {"allow": [{"origin": "https://api.github.com", "methods": []}]},
+            {"allow": [{"origin": "https://api.github.com", "methods": ["GET HTTP/1.1"]}]},
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected fail-closed ValueError for {bad_cfg!r}"):
+                ep.EgressPolicy(bad_cfg)
+
+        # Segment-boundary matching: /repos matches /repos and /repos/a, NEVER /repository-private/a
+        seg_rule = ep.EgressRule({"origin": "https://api.github.com", "methods": ["GET"], "path_prefixes": ["/repos"]})
+        self.assertTrue(seg_rule.matches_request("https", "api.github.com", 443, "GET", "/repos"))
+        self.assertTrue(seg_rule.matches_request("https", "api.github.com", 443, "GET", "/repos/acme"))
+        self.assertFalse(seg_rule.matches_request("https", "api.github.com", 443, "GET", "/repository-private/secret"))
+
+        # Multi-encoded traversal beyond 3 passes (5x and 12x) fails closed
+        encoded_5x = "/repos/%252525252e%252525252e/admin"
+        self.assertFalse(seg_rule.matches_request("https", "api.github.com", 443, "GET", encoded_5x))
+        deep = ".."
+        for _ in range(12):
+            deep = deep.replace("%", "%25").replace(".", "%2e")
+        self.assertFalse(seg_rule.matches_request("https", "api.github.com", 443, "GET", f"/repos/{deep}/admin"))
+
+    def test_non_loopback_listener_blocked_by_default(self) -> None:
+        for non_loopback in ("0.0.0.0", "::", "192.0.2.10", "example.com"):  # noqa: S104
+            with self.assertRaises(ValueError, msg=f"Expected refusal for non-loopback bind {non_loopback!r}"):
+                ep.AgentEgressProxy(policy=self.policy, host=non_loopback)
+
+    def test_concurrent_threads_pin_distinct_ips_without_bleed(self) -> None:
+        observed: dict[int, str] = {}
+        lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        class _ThreadRecordingBackend(httpcore.NetworkBackend):
+            def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+                tid = threading.get_ident()
+                with lock:
+                    observed[tid] = host
+                return object()  # type: ignore[return-value]
+
+            def connect_unix_socket(self, path, timeout=None, socket_options=None):
+                raise AssertionError("unix socket forbidden")
+
+            def sleep(self, seconds):
+                return None
+
+        backend = SSRFPinnedNetworkBackend(allow_private_targets=False, inner=_ThreadRecordingBackend())
+        results: list[tuple[str, str]] = []
+        errors: list[Exception] = []
+
+        def worker(idx: int) -> None:
+            expected_ip = f"1.1.1.{idx + 1}"
+            try:
+                with backend.pin_host("shared-api.example", expected_ip):
+                    barrier.wait(timeout=5.0)
+                    backend.connect_tcp("shared-api.example", 443)
+                    with lock:
+                        results.append((expected_ip, observed[threading.get_ident()]))
+            except Exception as exc:
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 8)
+        for expected_ip, dialed_ip in results:
+            self.assertEqual(expected_ip, dialed_ip)
 
 
 if __name__ == "__main__":
