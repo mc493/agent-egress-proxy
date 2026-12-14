@@ -11,6 +11,7 @@ from agent_egress_proxy.proxy import (
     RESERVED_SANDBOX_ENV_KEYS,
     SENSITIVE_HOST_ENV_KEYS,
     AgentEgressProxy,
+    CredentialSubstitutionError,
     EgressPolicy,
     EgressRule,
     EphemeralCertAuthority,
@@ -23,11 +24,12 @@ from agent_egress_proxy.proxy import (
     substitute_credential_headers,
 )
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 __all__ = [
     "__version__",
     "AgentEgressProxy",
+    "CredentialSubstitutionError",
     "DEFAULT_CLIENT_TIMEOUT",
     "DEFAULT_MAX_CONNECTIONS",
     "EgressPolicy",

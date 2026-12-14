@@ -31,13 +31,14 @@ Implements four defense-in-depth controls for sandboxed AI agent execution:
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import contextlib
 import datetime
 import hmac
 import http
-import http.server
 import ipaddress
 import json
+import math
 import os
 import shutil
 import socket
@@ -45,6 +46,7 @@ import socketserver
 import ssl
 import tempfile
 import threading
+import time
 import urllib.parse
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -61,11 +63,50 @@ MAX_HEADER_BYTES = 64 * 1024  # 64 KiB total inbound header block cap
 MAX_DECODE_PASSES = 10
 MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB inbound request body safety cap
 MAX_RESPONSE_BYTES = 25 * 1024 * 1024  # 25 MiB upstream response body safety cap
-DEFAULT_CLIENT_TIMEOUT = 15.0  # seconds per client socket read/write deadline
-DEFAULT_MAX_CONNECTIONS = 64  # bounded concurrent client handlers
+DEFAULT_CLIENT_TIMEOUT = 15.0  # seconds absolute monotonic deadline per client request
+DEFAULT_MAX_CONNECTIONS = 64  # bounded concurrent client worker pool capacity
+MAX_CLIENT_TIMEOUT = 3600.0
+MAX_CONNECTIONS_CAP = 4096
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _BLOCKED_INTERNAL_SUFFIXES = (".localhost", ".local", ".internal")
 _BLOCKED_INTERNAL_HOSTS = frozenset({"localhost", "localhost.localdomain", "metadata.google.internal"})
+
+_POLICY_ALLOWED_KEYS = frozenset(
+    {
+        "allow",
+        "allow_private_targets",
+        "guest_env",
+        "guestEnv",
+        "strip_env",
+        "stripEnv",
+        "blocked_url_prefixes",
+        "blocked_hosts",
+        "blocked_user_agents",
+        "ioc_path",
+    }
+)
+_RULE_ALLOWED_KEYS = frozenset(
+    {
+        "origin",
+        "methods",
+        "path_prefixes",
+        "pathPrefixes",
+        "credential",
+    }
+)
+_CRED_ALLOWED_KEYS = frozenset(
+    {
+        "header",
+        "placeholder",
+        "secret_env",
+        "secretEnv",
+        "prefix",
+        "allow_substring",
+        "allowSubstring",
+        "require_credential",
+        "requireCredential",
+    }
+)
 
 RESERVED_SANDBOX_ENV_KEYS = frozenset(
     {
@@ -90,6 +131,38 @@ _VALID_METHOD_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
 
 class SSRFBlockedError(ValueError):
     """Raised when a target host, resolved IP, or socket violates SSRF policy."""
+
+
+class CredentialSubstitutionError(ValueError):
+    """Raised when credential substitution fails closed (missing secret, mismatch, or required header absent)."""
+
+    def __init__(self, message: str, *, status_code: int = 403, action: str = "DENY_CREDENTIAL"):
+        super().__init__(message)
+        self.status_code = status_code
+        self.action = action
+
+
+class _RequestDeadlineExceeded(TimeoutError):
+    """Raised when the absolute monotonic request ingestion deadline expires."""
+
+
+def _validate_positive_finite_float(name: str, val: Any, *, max_value: Optional[float] = None) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a finite positive number")
+    fval = float(val)
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number")
+    if max_value is not None and fval > max_value:
+        raise ValueError(f"{name} must not exceed {max_value}")
+    return fval
+
+
+def _validate_positive_int(name: str, val: Any, *, max_value: Optional[int] = None) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    if max_value is not None and val > max_value:
+        raise ValueError(f"{name} must not exceed {max_value}")
+    return val
 
 SENSITIVE_HOST_ENV_KEYS = (
     "GITHUB_TOKEN",
@@ -116,14 +189,44 @@ def _normalize_origin(scheme: str, host: str, port: Optional[int]) -> str:
 
 
 def _parse_origin(origin_url: str) -> Tuple[str, str, int]:
-    parsed = urllib.parse.urlsplit(origin_url.strip())
-    scheme = (parsed.scheme or "https").lower()
-    if scheme not in ("http", "https"):
-        raise ValueError(f"Unsupported origin scheme: {scheme!r}")
-    host = (parsed.hostname or "").lower()
-    if not host:
+    """Parses and strictly validates a pure HTTP(S) origin (no userinfo, path, query, or fragment)."""
+    if not isinstance(origin_url, str):
         raise ValueError(f"Invalid origin URL: {origin_url!r}")
-    port = parsed.port or (443 if scheme == "https" else 80)
+    raw = origin_url.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        raise ValueError(f"Invalid origin URL: {origin_url!r}")
+    if "?" in raw or "#" in raw:
+        raise ValueError(f"Origin must not contain query or fragment components: {origin_url!r}")
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Origin must specify an explicit http or https scheme: {origin_url!r}")
+    if not parsed.netloc:
+        raise ValueError(f"Invalid origin URL (missing authority): {origin_url!r}")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"Origin must not contain userinfo: {origin_url!r}")
+    if parsed.path or parsed.query or parsed.fragment:
+        raise ValueError(f"Origin must not contain path, query, or fragment: {origin_url!r}")
+    if parsed.netloc.startswith("["):
+        if "]" not in parsed.netloc:
+            raise ValueError(f"Malformed IPv6 authority in origin: {origin_url!r}")
+        _, rest = parsed.netloc.split("]", 1)
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            raise ValueError(f"Malformed port in IPv6 origin: {origin_url!r}")
+    elif ":" in parsed.netloc:
+        _, port_part = parsed.netloc.rsplit(":", 1)
+        if not port_part.isdigit():
+            raise ValueError(f"Malformed port in origin: {origin_url!r}")
+    host = (parsed.hostname or "").lower()
+    if not host or any(ch.isspace() for ch in host):
+        raise ValueError(f"Invalid origin host: {origin_url!r}")
+    try:
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid origin port: {origin_url!r}") from exc
+    if explicit_port is not None and not (1 <= explicit_port <= 65535):
+        raise ValueError(f"Origin port out of range (1-65535): {origin_url!r}")
+    port = explicit_port if explicit_port is not None else (443 if scheme == "https" else 80)
     return scheme, host, port
 
 
@@ -172,15 +275,38 @@ def _path_matches_prefix(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(f"{prefix}/")
 
 
-def _is_loopback_bind_host(host: str) -> bool:
-    """Returns True only if host is ``localhost`` or a loopback IP literal (127.0.0.0/8, ::1)."""
+def _is_loopback_bind_host(
+    host: str,
+    resolve_fn: Optional[Callable[[str, Optional[int]], List[str]]] = None,
+) -> bool:
+    """Returns True only if host is a loopback IP literal or ``localhost`` resolving solely to loopback IPs."""
     clean = host.strip("[]").strip().lower().rstrip(".")
-    if clean == "localhost":
-        return True
+    if not clean or "%" in clean:
+        return False
     try:
         return ipaddress.ip_address(clean).is_loopback
     except ValueError:
+        pass
+    if clean != "localhost":
         return False
+    resolver = resolve_fn or _default_resolve_host
+    try:
+        addrs = resolver(clean, None)
+    except Exception:
+        return False
+    cleaned = [str(a).strip() for a in addrs if str(a).strip()]
+    if not cleaned:
+        return False
+    for addr_str in cleaned:
+        if "%" in addr_str:
+            return False
+        try:
+            ip_obj = ipaddress.ip_address(addr_str)
+        except ValueError:
+            return False
+        if not ip_obj.is_loopback:
+            return False
+    return True
 
 
 def _is_private_or_reserved_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -468,6 +594,10 @@ class EgressRule:
     def __init__(self, raw: Dict[str, Any]):
         if not isinstance(raw, dict):
             raise ValueError("Allow rule must be a JSON object")
+        unknown_keys = set(raw) - _RULE_ALLOWED_KEYS
+        if unknown_keys:
+            raise ValueError(f"Unknown allow rule field(s): {sorted(unknown_keys)}")
+
         origin_raw = raw.get("origin")
         if not isinstance(origin_raw, str) or not origin_raw.strip():
             raise ValueError("Allow rule 'origin' must be a non-empty string")
@@ -492,10 +622,15 @@ class EgressRule:
 
         has_snake_pfx = "path_prefixes" in raw
         has_camel_pfx = "pathPrefixes" in raw
+        if has_snake_pfx and has_camel_pfx:
+            raise ValueError("Allow rule cannot specify both 'path_prefixes' and 'pathPrefixes'")
         if has_snake_pfx or has_camel_pfx:
             prefixes = raw["path_prefixes"] if has_snake_pfx else raw["pathPrefixes"]
-            if not isinstance(prefixes, list):
-                raise ValueError("Allow rule 'path_prefixes' must be a list of strings")
+            if not isinstance(prefixes, list) or not prefixes:
+                raise ValueError(
+                    "Allow rule 'path_prefixes' must be a non-empty list of strings; "
+                    "omit or use ['/'] for unrestricted paths"
+                )
             validated_prefixes: List[str] = []
             for p in prefixes:
                 if not isinstance(p, str) or not p.startswith("/"):
@@ -512,6 +647,16 @@ class EgressRule:
             cred = raw["credential"]
             if not isinstance(cred, dict):
                 raise ValueError("Allow rule 'credential' must be a JSON object")
+            unknown_cred = set(cred) - _CRED_ALLOWED_KEYS
+            if unknown_cred:
+                raise ValueError(f"Unknown credential field(s): {sorted(unknown_cred)}")
+            if "secret_env" in cred and "secretEnv" in cred:
+                raise ValueError("credential cannot specify both 'secret_env' and 'secretEnv'")
+            if "allow_substring" in cred and "allowSubstring" in cred:
+                raise ValueError("credential cannot specify both 'allow_substring' and 'allowSubstring'")
+            if "require_credential" in cred and "requireCredential" in cred:
+                raise ValueError("credential cannot specify both 'require_credential' and 'requireCredential'")
+
             header_name = cred.get("header")
             secret_env = cred.get("secret_env") if "secret_env" in cred else cred.get("secretEnv")
             placeholder = cred.get("placeholder")
@@ -584,10 +729,15 @@ def _load_ioc_denylist(ioc_path: Optional[str]) -> Dict[str, List[str]]:
         raise ValueError(f"Failed to load IOC denylist from {ioc_path!r}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"IOC denylist root must be a JSON object: {ioc_path!r}")
+    for field in ("blocked_url_prefixes", "blocked_hosts", "blocked_user_agents"):
+        if field in data:
+            entries = data[field]
+            if not isinstance(entries, list) or not all(isinstance(x, str) for x in entries):
+                raise ValueError(f"IOC denylist '{field}' must be a list of strings: {ioc_path!r}")
     return {
-        "url_prefixes": [str(u).strip().lower() for u in data.get("blocked_url_prefixes", []) if str(u).strip()],
-        "hosts": [str(h).strip().lower() for h in data.get("blocked_hosts", []) if str(h).strip()],
-        "user_agents": [str(ua).strip().lower() for ua in data.get("blocked_user_agents", []) if str(ua).strip()],
+        "url_prefixes": [u.strip().lower() for u in data.get("blocked_url_prefixes", []) if u.strip()],
+        "hosts": [h.strip().lower() for h in data.get("blocked_hosts", []) if h.strip()],
+        "user_agents": [ua.strip().lower() for ua in data.get("blocked_user_agents", []) if ua.strip()],
     }
 
 
@@ -603,6 +753,9 @@ class EgressPolicy:
         if config is not None and not isinstance(config, dict):
             raise ValueError("Proxy policy config must be a JSON object")
         cfg = config if config is not None else {}
+        unknown_policy_keys = set(cfg) - _POLICY_ALLOWED_KEYS
+        if unknown_policy_keys:
+            raise ValueError(f"Unknown policy field(s): {sorted(unknown_policy_keys)}")
 
         if "allow_private_targets" in cfg:
             if not isinstance(cfg["allow_private_targets"], bool):
@@ -618,6 +771,8 @@ class EgressPolicy:
 
         has_snake_ge = "guest_env" in cfg
         has_camel_ge = "guestEnv" in cfg
+        if has_snake_ge and has_camel_ge:
+            raise ValueError("Policy cannot specify both 'guest_env' and 'guestEnv'")
         raw_guest_env = cfg["guest_env"] if has_snake_ge else (cfg["guestEnv"] if has_camel_ge else {})
         if not isinstance(raw_guest_env, dict):
             raise ValueError("Policy 'guest_env' must be a JSON object")
@@ -631,6 +786,8 @@ class EgressPolicy:
 
         has_snake_se = "strip_env" in cfg
         has_camel_se = "stripEnv" in cfg
+        if has_snake_se and has_camel_se:
+            raise ValueError("Policy cannot specify both 'strip_env' and 'stripEnv'")
         raw_strip_env = cfg["strip_env"] if has_snake_se else (cfg["stripEnv"] if has_camel_se else [])
         if not isinstance(raw_strip_env, list) or not all(isinstance(k, str) and k.strip() for k in raw_strip_env):
             raise ValueError("Policy 'strip_env' must be a list of non-empty strings")
@@ -909,11 +1066,17 @@ def substitute_credential_headers(
     rule: EgressRule,
     host_env: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, str], bool]:
-    """Replaces a guest placeholder header value with the real host secret.
+    """Replaces a guest placeholder header value with the real host secret (fail-closed).
 
-    Returns ``(updated_headers, injected_bool)``.
+    Raises ``CredentialSubstitutionError`` on missing host secrets, placeholder
+    mismatches, duplicate credential headers, or missing required headers so direct
+    callers cannot silently forward unchanged untrusted headers.
+    Returns ``(updated_headers, injected_bool)`` when permitted.
     """
-    updated, injected, _ = resolve_credential_substitution(headers, rule, host_env=host_env)
+    updated, injected, cred_err = resolve_credential_substitution(headers, rule, host_env=host_env)
+    if cred_err is not None:
+        err_code, err_action, err_msg = cred_err
+        raise CredentialSubstitutionError(err_msg.strip(), status_code=err_code, action=err_action)
     return updated, injected
 
 
@@ -962,9 +1125,207 @@ def build_sandbox_env(
     return src
 
 
-class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
+class _DeadlineSocketReader:
+    """Buffered incremental socket reader enforcing an absolute monotonic deadline."""
+
+    def __init__(self, sock: socket.socket, deadline: float):
+        self._sock = sock
+        self._deadline = deadline
+        self._buf = bytearray()
+
+    def _remaining(self) -> float:
+        rem = self._deadline - time.monotonic()
+        if rem <= 0.0:
+            raise _RequestDeadlineExceeded("Request ingestion deadline exceeded")
+        return rem
+
+    def _recv_more(self, max_bytes: int = 8192) -> bytes:
+        rem = self._remaining()
+        self._sock.settimeout(rem)
+        try:
+            chunk = self._sock.recv(max_bytes)
+        except (socket.timeout, TimeoutError) as exc:
+            raise _RequestDeadlineExceeded("Request ingestion deadline exceeded") from exc
+        if time.monotonic() > self._deadline:
+            raise _RequestDeadlineExceeded("Request ingestion deadline exceeded")
+        return chunk
+
+    def readline_bounded(self, max_bytes: int) -> Tuple[bytes, bool]:
+        """Reads up to ``\\n`` or ``max_bytes`` under the absolute deadline."""
+        while True:
+            nl_idx = self._buf.find(b"\n")
+            if nl_idx != -1:
+                end = nl_idx + 1
+                if end > max_bytes:
+                    return bytes(self._buf[:max_bytes]), True
+                line = bytes(self._buf[:end])
+                del self._buf[:end]
+                return line, False
+            if len(self._buf) > max_bytes:
+                return bytes(self._buf[:max_bytes]), True
+            chunk = self._recv_more(min(8192, max_bytes - len(self._buf) + 1))
+            if not chunk:
+                line = bytes(self._buf)
+                self._buf.clear()
+                return line, False
+            self._buf.extend(chunk)
+
+    def read_exact(self, nbytes: int) -> bytes:
+        """Reads ``nbytes`` bytes under the absolute deadline (shorter only on EOF)."""
+        if nbytes <= 0:
+            return b""
+        out = bytearray()
+        if self._buf:
+            take = min(nbytes, len(self._buf))
+            out.extend(self._buf[:take])
+            del self._buf[:take]
+        while len(out) < nbytes:
+            need = nbytes - len(out)
+            chunk = self._recv_more(min(65536, need))
+            if not chunk:
+                break
+            out.extend(chunk)
+        return bytes(out)
+
+
+def _read_bounded_http_request(
+    reader: _DeadlineSocketReader,
+) -> Tuple[Optional[Tuple[str, str, List[Tuple[str, str]], bytes]], Optional[Tuple[int, str]]]:
+    """Incrementally parses one HTTP/1.1 request under absolute deadline and header/body bounds."""
+    req_line_raw, exceeded = reader.readline_bounded(MAX_HEADER_BYTES)
+    if exceeded:
+        return None, (414, f"Request line exceeds {MAX_HEADER_BYTES} bytes\n")
+    if not req_line_raw:
+        return None, None
+    if not req_line_raw.endswith(b"\n"):
+        return None, (400, "Incomplete HTTP request line\n")
+
+    req_line = req_line_raw.decode("latin-1").rstrip("\r\n")
+    parts = req_line.split(" ")
+    if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2].startswith("HTTP/"):
+        return None, (400, "Malformed HTTP request line\n")
+    method = parts[0].upper()
+    if not set(method).issubset(_VALID_METHOD_CHARS):
+        return None, (400, "Malformed HTTP method token\n")
+    target = parts[1]
+
+    raw_headers: List[Tuple[str, str]] = []
+    total_header_bytes = len(req_line_raw)
+    while True:
+        budget = MAX_HEADER_BYTES - total_header_bytes
+        if budget <= 0:
+            return None, (431, f"Request headers exceed maximum allowed size ({MAX_HEADER_BYTES} bytes)\n")
+        hline_raw, line_exceeded = reader.readline_bounded(budget)
+        if line_exceeded:
+            return None, (431, f"Request headers exceed maximum allowed size ({MAX_HEADER_BYTES} bytes)\n")
+        if not hline_raw or not hline_raw.endswith(b"\n"):
+            return None, (400, "Incomplete HTTP request headers\n")
+        total_header_bytes += len(hline_raw)
+        if total_header_bytes > MAX_HEADER_BYTES:
+            return None, (431, f"Request headers exceed maximum allowed size ({MAX_HEADER_BYTES} bytes)\n")
+        hline = hline_raw.decode("latin-1")
+        if hline in ("\r\n", "\n"):
+            break
+        if ":" not in hline:
+            return None, (400, "Malformed HTTP header line rejected\n")
+        if len(raw_headers) >= MAX_HEADER_COUNT:
+            return None, (431, f"Too many request headers (max {MAX_HEADER_COUNT})\n")
+        k_raw, v_raw = hline.rstrip("\r\n").split(":", 1)
+        raw_headers.append((k_raw, v_raw.strip(" \t")))
+
+    nbytes, err = _parse_bounded_content_length(raw_headers)
+    if err is not None:
+        return None, err
+    if method == "CONNECT" and nbytes > 0:
+        return None, (400, "CONNECT request must not contain a body\n")
+
+    body = reader.read_exact(nbytes) if nbytes > 0 else b""
+    if nbytes > 0 and len(body) < nbytes:
+        return None, (400, "Incomplete request body\n")
+    return (method, target, raw_headers, body), None
+
+
+def _send_http_response(
+    sock: socket.socket,
+    code: int,
+    headers: Dict[str, str],
+    body: bytes,
+    *,
+    write_timeout: float = 5.0,
+) -> None:
+    """Writes an HTTP/1.1 response with Connection: close under a bounded write timeout."""
+    reason = http.HTTPStatus(code).phrase if code in http.HTTPStatus._value2member_map_ else "Error"
+    lines = [f"HTTP/1.1 {code} {reason}\r\n"]
+    for k, v in headers.items():
+        if k.lower() in ("transfer-encoding", "connection", "content-encoding", "content-length"):
+            continue
+        clean_k = str(k).replace("\r", "").replace("\n", "")
+        clean_v = str(v).replace("\r", "").replace("\n", "")
+        lines.append(f"{clean_k}: {clean_v}\r\n")
+    lines.append(f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n")
+    payload = "".join(lines).encode("latin-1") + body
+    try:
+        sock.settimeout(max(0.05, write_timeout))
+        sock.sendall(payload)
+    except OSError:
+        pass
+
+
+class _NoOpRequestHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        return
+
+
+class _BoundedHTTPServer(socketserver.TCPServer):
+    """TCP server enforcing pre-thread admission control via a fixed worker pool."""
+
     allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        handler_fn: Callable[[socket.socket], None],
+        max_connections: int,
+    ):
+        self.address_family = socket.AF_INET6 if ":" in server_address[0] else socket.AF_INET
+        self._handler_fn = handler_fn
+        self._conn_sem = threading.BoundedSemaphore(max_connections)
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_connections,
+            thread_name_prefix="egress-proxy-worker",
+        )
+        super().__init__(server_address, _NoOpRequestHandler, bind_and_activate=True)
+
+    def process_request(self, request: socket.socket, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            _send_http_response(
+                request,
+                503,
+                {"Content-Type": "text/plain; charset=utf-8"},
+                b"Proxy concurrency capacity exceeded\n",
+                write_timeout=0.05,
+            )
+            self.shutdown_request(request)
+            return
+
+        def _worker() -> None:
+            try:
+                self._handler_fn(request)
+            except (OSError, ssl.SSLError):
+                return
+            finally:
+                self.shutdown_request(request)
+                self._conn_sem.release()
+
+        try:
+            self._executor.submit(_worker)
+        except RuntimeError:
+            self.shutdown_request(request)
+            self._conn_sem.release()
+
+    def close_pool(self) -> None:
+        self._executor.shutdown(wait=True, cancel_futures=True)
 
 
 class AgentEgressProxy:
@@ -985,13 +1346,15 @@ class AgentEgressProxy:
         client_timeout: float = DEFAULT_CLIENT_TIMEOUT,
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
     ):
-        if max_response_bytes <= 0:
-            raise ValueError("max_response_bytes must be a positive integer")
-        if client_timeout <= 0:
-            raise ValueError("client_timeout must be positive")
-        if max_connections <= 0:
-            raise ValueError("max_connections must be a positive integer")
-        if not allow_non_loopback and not _is_loopback_bind_host(host):
+        if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
+            raise ValueError("port must be an integer between 0 and 65535")
+        timeout_val = _validate_positive_finite_float("timeout", timeout, max_value=MAX_CLIENT_TIMEOUT)
+        client_timeout_val = _validate_positive_finite_float(
+            "client_timeout", client_timeout, max_value=MAX_CLIENT_TIMEOUT
+        )
+        max_resp_val = _validate_positive_int("max_response_bytes", max_response_bytes)
+        max_conn_val = _validate_positive_int("max_connections", max_connections, max_value=MAX_CONNECTIONS_CAP)
+        if not allow_non_loopback and not _is_loopback_bind_host(host, resolve_fn=resolve_fn):
             raise ValueError(
                 f"Refusing to bind unauthenticated proxy to non-loopback address {host!r}; "
                 "pass allow_non_loopback=True only behind strict firewall or mTLS isolation"
@@ -1001,13 +1364,14 @@ class AgentEgressProxy:
         self.host_env = dict(host_env) if host_env is not None else dict(os.environ)
         self.upstream_ca_file = upstream_ca_file
         self.audit_log_path = audit_log_path
-        self.max_response_bytes = int(max_response_bytes)
-        self.client_timeout = float(client_timeout)
-        self.max_connections = int(max_connections)
-        self._conn_sem = threading.BoundedSemaphore(self.max_connections)
+        self.max_response_bytes = max_resp_val
+        self.client_timeout = client_timeout_val
+        self.max_connections = max_conn_val
         self._resolve_fn = resolve_fn
         self._stopped = False
         self._stop_lock = threading.Lock()
+        self._sockets_lock = threading.Lock()
+        self._active_sockets: set[socket.socket] = set()
         self._tmpdir = tempfile.mkdtemp(prefix="agent_egress_ca_")
         os.chmod(self._tmpdir, 0o700)
         self.ca = EphemeralCertAuthority(self._tmpdir)
@@ -1023,140 +1387,17 @@ class AgentEgressProxy:
         self._client = httpx.Client(
             transport=_SSRFPinnedTransport(self._pinned_backend, verify=ssl_verify),
             follow_redirects=False,
-            timeout=timeout,
+            timeout=timeout_val,
             trust_env=False,
         )
 
-        proxy_ref = self
-
-        class ProxyHandler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def handle(self) -> None:
-                if not proxy_ref._conn_sem.acquire(blocking=False):
-                    msg = b"Proxy concurrency capacity exceeded\n"
-                    try:
-                        self.connection.settimeout(2.0)
-                        self.connection.sendall(
-                            b"HTTP/1.1 503 Service Unavailable\r\n"
-                            b"Content-Type: text/plain; charset=utf-8\r\n"
-                            + f"Content-Length: {len(msg)}\r\n".encode("latin-1")
-                            + b"Connection: close\r\n\r\n"
-                            + msg
-                        )
-                    except OSError:
-                        pass
-                    return
-                try:
-                    self.connection.settimeout(proxy_ref.client_timeout)
-                    super().handle()
-                finally:
-                    proxy_ref._conn_sem.release()
-
-            def log_message(self, format: str, *args: Any) -> None:
-                return
-
-            def _send_text(self, code: int, body: str) -> None:
-                raw = body.encode("utf-8")
-                self.close_connection = True
-                self.send_response(code)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def do_CONNECT(self) -> None:
-                target = self.path.strip()
-                if ":" in target:
-                    h, p_str = target.rsplit(":", 1)
-                    try:
-                        tport = int(p_str)
-                    except ValueError:
-                        self._send_text(400, "Bad CONNECT port\n")
-                        return
-                else:
-                    h, tport = target, 443
-                thost = h.strip("[]")
-
-                if not proxy_ref.policy.allows_connect(thost, tport):
-                    proxy_ref._record_audit("DENY_CONNECT", "CONNECT", f"https://{thost}:{tport}", 403, False)
-                    self._send_text(403, f"Egress denied by policy for {thost}:{tport}\n")
-                    return
-
-                if not proxy_ref.policy.allow_private_targets and _is_private_or_reserved_host(
-                    thost, resolve_fn=proxy_ref._resolve_fn
-                ):
-                    proxy_ref._record_audit("DENY_SSRF", "CONNECT", f"https://{thost}:{tport}", 403, False)
-                    self._send_text(403, f"Private/reserved egress target blocked: {thost}\n")
-                    return
-
-                self.send_response(200, "Connection Established")
-                self.end_headers()
-
-                cert_path, key_path = proxy_ref.ca.get_leaf_cert_paths(thost)
-                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
-                try:
-                    tls_sock = ctx.wrap_socket(self.connection, server_side=True)
-                except ssl.SSLError:
-                    return
-
-                try:
-                    proxy_ref._handle_mitm_tls_stream(tls_sock, thost, tport)
-                finally:
-                    self.close_connection = True
-                    try:
-                        tls_sock.close()
-                    except OSError:
-                        pass
-
-            def _handle_plain_http(self) -> None:
-                parsed = urllib.parse.urlsplit(self.path)
-                if not parsed.scheme or not parsed.hostname:
-                    self._send_text(400, "Absolute proxy URI required\n")
-                    return
-                scheme = parsed.scheme.lower()
-                if scheme not in ("http", "https"):
-                    self._send_text(400, "Unsupported proxy scheme\n")
-                    return
-                thost = parsed.hostname.lower()
-                tport = parsed.port or (443 if scheme == "https" else 80)
-                req_path = parsed.path or "/"
-                if parsed.query:
-                    req_path = f"{req_path}?{parsed.query}"
-
-                raw_headers = list(self.headers.items())
-                nbytes, err = _parse_bounded_content_length(raw_headers)
-                if err is not None:
-                    self._send_text(err[0], err[1])
-                    return
-                body = self.rfile.read(nbytes) if nbytes > 0 else b""
-
-                code, resp_hdrs, resp_body = proxy_ref._dispatch_upstream(
-                    scheme, thost, tport, self.command, req_path, raw_headers, body
-                )
-                self.send_response(code)
-                for k, v in resp_hdrs.items():
-                    if k.lower() in ("transfer-encoding", "connection", "content-encoding", "content-length"):
-                        continue
-                    self.send_header(k, v)
-                self.send_header("Content-Length", str(len(resp_body)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(resp_body)
-
-            do_GET = _handle_plain_http
-            do_HEAD = _handle_plain_http
-            do_POST = _handle_plain_http
-            do_PUT = _handle_plain_http
-            do_PATCH = _handle_plain_http
-            do_DELETE = _handle_plain_http
-            do_OPTIONS = _handle_plain_http
-
-        self._server = _ThreadedHTTPServer((host, port), ProxyHandler)
+        self._server = _BoundedHTTPServer((host, port), self._handle_client_socket, self.max_connections)
         self.port = self._server.server_address[1]
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
 
     def __enter__(self) -> "AgentEgressProxy":
         self.start()
@@ -1182,9 +1423,230 @@ class AgentEgressProxy:
                 return
             self._stopped = True
         self._server.shutdown()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
         self._server.server_close()
+        with self._sockets_lock:
+            lingering = list(self._active_sockets)
+        for sock in lingering:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._server.close_pool()
         self._client.close()
         shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _register_socket(self, sock: socket.socket) -> None:
+        with self._sockets_lock:
+            self._active_sockets.add(sock)
+
+    def _unregister_socket(self, sock: socket.socket) -> None:
+        with self._sockets_lock:
+            self._active_sockets.discard(sock)
+
+    def _handle_client_socket(self, sock: socket.socket) -> None:
+        self._register_socket(sock)
+        deadline = time.monotonic() + self.client_timeout
+        write_timeout = min(self.client_timeout, 5.0)
+        try:
+            reader = _DeadlineSocketReader(sock, deadline)
+            try:
+                parsed_req, err = _read_bounded_http_request(reader)
+            except _RequestDeadlineExceeded:
+                _send_http_response(
+                    sock,
+                    408,
+                    {"Content-Type": "text/plain; charset=utf-8"},
+                    b"Request deadline exceeded\n",
+                    write_timeout=min(0.5, write_timeout),
+                )
+                return
+            except OSError:
+                return
+
+            if err is not None:
+                _send_http_response(
+                    sock,
+                    err[0],
+                    {"Content-Type": "text/plain; charset=utf-8"},
+                    err[1].encode("utf-8"),
+                    write_timeout=write_timeout,
+                )
+                return
+            if parsed_req is None:
+                return
+
+            method, target, raw_headers, body = parsed_req
+            if method == "CONNECT":
+                self._handle_connect(sock, target, deadline, write_timeout)
+                return
+
+            parsed = urllib.parse.urlsplit(target)
+            if not parsed.scheme or not parsed.hostname:
+                _send_http_response(
+                    sock,
+                    400,
+                    {"Content-Type": "text/plain; charset=utf-8"},
+                    b"Absolute proxy URI required\n",
+                    write_timeout=write_timeout,
+                )
+                return
+            scheme = parsed.scheme.lower()
+            if scheme not in ("http", "https"):
+                _send_http_response(
+                    sock,
+                    400,
+                    {"Content-Type": "text/plain; charset=utf-8"},
+                    b"Unsupported proxy scheme\n",
+                    write_timeout=write_timeout,
+                )
+                return
+            try:
+                explicit_port = parsed.port
+            except ValueError:
+                _send_http_response(
+                    sock,
+                    400,
+                    {"Content-Type": "text/plain; charset=utf-8"},
+                    b"Invalid proxy target port\n",
+                    write_timeout=write_timeout,
+                )
+                return
+            if explicit_port is not None and not (1 <= explicit_port <= 65535):
+                _send_http_response(
+                    sock,
+                    400,
+                    {"Content-Type": "text/plain; charset=utf-8"},
+                    b"Invalid proxy target port\n",
+                    write_timeout=write_timeout,
+                )
+                return
+            thost = parsed.hostname.lower()
+            tport = explicit_port if explicit_port is not None else (443 if scheme == "https" else 80)
+            req_path = parsed.path or "/"
+            if parsed.query:
+                req_path = f"{req_path}?{parsed.query}"
+
+            code, resp_hdrs, resp_body = self._dispatch_upstream(
+                scheme, thost, tport, method, req_path, raw_headers, body
+            )
+            _send_http_response(sock, code, resp_hdrs, resp_body, write_timeout=write_timeout)
+        finally:
+            self._unregister_socket(sock)
+
+    def _handle_connect(self, sock: socket.socket, target: str, deadline: float, write_timeout: float) -> None:
+        clean_target = target.strip()
+        if clean_target.startswith("["):
+            if "]" not in clean_target:
+                _send_http_response(
+                    sock, 400, {"Content-Type": "text/plain; charset=utf-8"}, b"Bad CONNECT host\n",
+                    write_timeout=write_timeout,
+                )
+                return
+            h, rest = clean_target.split("]", 1)
+            thost = h.lstrip("[")
+            if rest.startswith(":"):
+                p_str = rest[1:]
+                if not p_str.isdigit():
+                    _send_http_response(
+                        sock, 400, {"Content-Type": "text/plain; charset=utf-8"}, b"Bad CONNECT port\n",
+                        write_timeout=write_timeout,
+                    )
+                    return
+                tport = int(p_str)
+            elif not rest:
+                tport = 443
+            else:
+                _send_http_response(
+                    sock, 400, {"Content-Type": "text/plain; charset=utf-8"}, b"Bad CONNECT target\n",
+                    write_timeout=write_timeout,
+                )
+                return
+        elif ":" in clean_target:
+            h, p_str = clean_target.rsplit(":", 1)
+            if not p_str.isdigit():
+                _send_http_response(
+                    sock, 400, {"Content-Type": "text/plain; charset=utf-8"}, b"Bad CONNECT port\n",
+                    write_timeout=write_timeout,
+                )
+                return
+            thost, tport = h, int(p_str)
+        else:
+            thost, tport = clean_target, 443
+
+        if not thost or not (1 <= tport <= 65535):
+            _send_http_response(
+                sock, 400, {"Content-Type": "text/plain; charset=utf-8"}, b"Bad CONNECT port\n",
+                write_timeout=write_timeout,
+            )
+            return
+
+        if not self.policy.allows_connect(thost, tport):
+            self._record_audit("DENY_CONNECT", "CONNECT", f"https://{thost}:{tport}", 403, False)
+            _send_http_response(
+                sock,
+                403,
+                {"Content-Type": "text/plain; charset=utf-8"},
+                f"Egress denied by policy for {thost}:{tport}\n".encode("utf-8"),
+                write_timeout=write_timeout,
+            )
+            return
+
+        if not self.policy.allow_private_targets and _is_private_or_reserved_host(
+            thost, resolve_fn=self._resolve_fn
+        ):
+            self._record_audit("DENY_SSRF", "CONNECT", f"https://{thost}:{tport}", 403, False)
+            _send_http_response(
+                sock,
+                403,
+                {"Content-Type": "text/plain; charset=utf-8"},
+                f"Private/reserved egress target blocked: {thost}\n".encode("utf-8"),
+                write_timeout=write_timeout,
+            )
+            return
+
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            _send_http_response(
+                sock,
+                408,
+                {"Content-Type": "text/plain; charset=utf-8"},
+                b"Request deadline exceeded\n",
+                write_timeout=min(0.5, write_timeout),
+            )
+            return
+        try:
+            sock.settimeout(rem)
+            sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        except OSError:
+            return
+
+        cert_path, key_path = self.ca.get_leaf_cert_paths(thost)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return
+        try:
+            sock.settimeout(rem)
+            tls_sock = ctx.wrap_socket(sock, server_side=True)
+        except (ssl.SSLError, OSError):
+            return
+
+        self._register_socket(tls_sock)
+        try:
+            self._handle_mitm_tls_stream(tls_sock, thost, tport, deadline=deadline)
+        finally:
+            self._unregister_socket(tls_sock)
+            try:
+                tls_sock.close()
+            except OSError:
+                pass
 
     def _record_audit(
         self,
@@ -1318,92 +1780,45 @@ class AgentEgressProxy:
             self._record_audit("UPSTREAM_ERROR", method, full_url, 502, injected)
             return 502, {"Content-Type": "text/plain"}, f"Upstream proxy error: {safe_msg}\n".encode()
 
-    def _handle_mitm_tls_stream(self, tls_sock: ssl.SSLSocket, host: str, port: int) -> None:
-        tls_sock.settimeout(self.client_timeout)
-        rfile = tls_sock.makefile("rb")
-        wfile = tls_sock.makefile("wb")
+    def _handle_mitm_tls_stream(
+        self,
+        tls_sock: ssl.SSLSocket,
+        host: str,
+        port: int,
+        *,
+        deadline: Optional[float] = None,
+    ) -> None:
+        eff_deadline = deadline if deadline is not None else (time.monotonic() + self.client_timeout)
+        write_timeout = min(self.client_timeout, 5.0)
+        reader = _DeadlineSocketReader(tls_sock, eff_deadline)
         try:
-            req_line_raw = rfile.readline(MAX_HEADER_BYTES + 1)
-            if not req_line_raw:
-                return
-            if len(req_line_raw) > MAX_HEADER_BYTES:
-                err_raw = f"Request line exceeds {MAX_HEADER_BYTES} bytes\n".encode("utf-8")
-                wfile.write(
-                    f"HTTP/1.1 414 URI Too Long\r\nContent-Type: text/plain; charset=utf-8\r\n"
-                    f"Content-Length: {len(err_raw)}\r\nConnection: close\r\n\r\n".encode("latin-1")
-                )
-                wfile.write(err_raw)
-                wfile.flush()
-                return
-            req_line = req_line_raw.decode("latin-1")
-            parts = req_line.strip().split(" ", 2)
-            if len(parts) < 2:
-                return
-            method, path = parts[0].upper(), parts[1]
-
-            raw_headers: List[Tuple[str, str]] = []
-            total_header_bytes = len(req_line_raw)
-            framing_err: Optional[Tuple[int, str]] = None
-            while True:
-                hline_raw = rfile.readline(MAX_HEADER_BYTES + 1)
-                if not hline_raw:
-                    break
-                total_header_bytes += len(hline_raw)
-                if total_header_bytes > MAX_HEADER_BYTES:
-                    framing_err = (431, f"Request headers exceed maximum allowed size ({MAX_HEADER_BYTES} bytes)\n")
-                    break
-                hline = hline_raw.decode("latin-1")
-                if hline in ("\r\n", "\n"):
-                    break
-                if ":" not in hline:
-                    framing_err = (400, "Malformed HTTP header line rejected\n")
-                    break
-                if len(raw_headers) >= MAX_HEADER_COUNT:
-                    framing_err = (431, f"Too many request headers (max {MAX_HEADER_COUNT})\n")
-                    break
-                k, v = hline.split(":", 1)
-                raw_headers.append((k.strip(), v.strip()))
-
-            if framing_err is not None:
-                nbytes, err = 0, framing_err
-            else:
-                nbytes, err = _parse_bounded_content_length(raw_headers)
-            if err is not None:
-                err_code, err_msg = err
-                err_raw = err_msg.encode("utf-8")
-                reason = http.HTTPStatus(err_code).phrase if err_code in http.HTTPStatus._value2member_map_ else "Error"
-                wfile.write(
-                    f"HTTP/1.1 {err_code} {reason}\r\n"
-                    f"Content-Type: text/plain; charset=utf-8\r\n"
-                    f"Content-Length: {len(err_raw)}\r\n"
-                    f"Connection: close\r\n\r\n".encode("latin-1")
-                )
-                wfile.write(err_raw)
-                wfile.flush()
-                return
-
-            body = rfile.read(nbytes) if nbytes > 0 else b""
-            if nbytes > 0 and len(body) < nbytes:
-                err_raw = b"Incomplete request body\n"
-                wfile.write(
-                    f"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\n"
-                    f"Content-Length: {len(err_raw)}\r\nConnection: close\r\n\r\n".encode("latin-1")
-                )
-                wfile.write(err_raw)
-                wfile.flush()
-                return
-
-            code, resp_hdrs, resp_body = self._dispatch_upstream(
-                "https", host, port, method, path, raw_headers, body
+            parsed_req, err = _read_bounded_http_request(reader)
+        except _RequestDeadlineExceeded:
+            _send_http_response(
+                tls_sock,
+                408,
+                {"Content-Type": "text/plain; charset=utf-8"},
+                b"Request deadline exceeded\n",
+                write_timeout=min(0.5, write_timeout),
             )
-            reason = http.HTTPStatus(code).phrase if code in http.HTTPStatus._value2member_map_ else "OK"
-            wfile.write(f"HTTP/1.1 {code} {reason}\r\n".encode("latin-1"))
-            for k, v in resp_hdrs.items():
-                if k.lower() in ("transfer-encoding", "connection", "content-encoding", "content-length"):
-                    continue
-                wfile.write(f"{k}: {v}\r\n".encode("latin-1"))
-            wfile.write(f"Content-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode("latin-1"))
-            wfile.write(resp_body)
-            wfile.flush()
+            return
         except OSError:
             return
+
+        if err is not None:
+            _send_http_response(
+                tls_sock,
+                err[0],
+                {"Content-Type": "text/plain; charset=utf-8"},
+                err[1].encode("utf-8"),
+                write_timeout=write_timeout,
+            )
+            return
+        if parsed_req is None:
+            return
+
+        method, path, raw_headers, body = parsed_req
+        code, resp_hdrs, resp_body = self._dispatch_upstream(
+            "https", host, port, method, path, raw_headers, body
+        )
+        _send_http_response(tls_sock, code, resp_hdrs, resp_body, write_timeout=write_timeout)

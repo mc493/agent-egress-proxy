@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -31,13 +32,16 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 import agent_egress_proxy as ep  # noqa: E402
+from agent_egress_proxy.cli import build_parser  # noqa: E402
 from agent_egress_proxy.proxy import (  # noqa: E402
     MAX_BODY_BYTES,
     MAX_HEADER_BYTES,
     MAX_HEADER_COUNT,
     RESERVED_SANDBOX_ENV_KEYS,
+    CredentialSubstitutionError,
     SSRFBlockedError,
     SSRFPinnedNetworkBackend,
+    _is_loopback_bind_host,
     _is_private_or_reserved_host,
     _parse_bounded_content_length,
     resolve_public_host_ips,
@@ -80,6 +84,17 @@ class _ThreadedTestServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class TestAgentEgressProxy(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._shared_tls_dir = tempfile.TemporaryDirectory()
+        cls._shared_cert_path = Path(cls._shared_tls_dir.name) / "up.crt"
+        cls._shared_key_path = Path(cls._shared_tls_dir.name) / "up.key"
+        _write_test_tls_pair(cls._shared_cert_path, cls._shared_key_path)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._shared_tls_dir.cleanup()
+
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
         self.tmp = Path(self.tmpdir.name)
@@ -145,20 +160,25 @@ class TestAgentEgressProxy(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(payload)
 
-        self.cert_path = self.tmp / "up.crt"
-        self.key_path = self.tmp / "up.key"
-        _write_test_tls_pair(self.cert_path, self.key_path)
+        self.cert_path = self._shared_cert_path
+        self.key_path = self._shared_key_path
 
         self.https_up = _ThreadedTestServer(("127.0.0.1", 0), UpstreamHandler)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(certfile=str(self.cert_path), keyfile=str(self.key_path))
         self.https_up.socket = ctx.wrap_socket(self.https_up.socket, server_side=True)
         self.up_port = self.https_up.server_address[1]
-        threading.Thread(target=self.https_up.serve_forever, daemon=True).start()
+        self._https_thread = threading.Thread(
+            target=self.https_up.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        self._https_thread.start()
 
         self.http_up = _ThreadedTestServer(("127.0.0.1", 0), UpstreamHandler)
         self.http_port = self.http_up.server_address[1]
-        threading.Thread(target=self.http_up.serve_forever, daemon=True).start()
+        self._http_thread = threading.Thread(
+            target=self.http_up.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        self._http_thread.start()
 
         self.real_secret = "ghp_SyntheticExampleSecretValue9988776655"
         self.placeholder = "Bearer placeholder-github-token"
@@ -200,8 +220,10 @@ class TestAgentEgressProxy(unittest.TestCase):
     def tearDown(self) -> None:
         self.proxy.stop()
         self.https_up.shutdown()
+        self._https_thread.join(timeout=2.0)
         self.https_up.server_close()
         self.http_up.shutdown()
+        self._http_thread.join(timeout=2.0)
         self.http_up.server_close()
         self.tmpdir.cleanup()
 
@@ -753,7 +775,7 @@ class TestAgentEgressProxy(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"Expected fail-closed rejection for credential={bad_cred!r}"):
                 ep.EgressPolicy({"allow": [{"origin": "https://api.github.com", "credential": bad_cred}]})
 
-        # Substring substitution is OFF by default and requires explicit allow_substring=True
+        # Substring substitution is OFF by default and raises CredentialSubstitutionError on mismatch
         exact_rule = ep.EgressRule(
             {
                 "origin": "https://api.github.com",
@@ -764,11 +786,12 @@ class TestAgentEgressProxy(unittest.TestCase):
                 },
             }
         )
-        hdrs_no, inj_no = ep.substitute_credential_headers(
-            {"Authorization": "Bearer placeholder-tok"}, exact_rule, host_env={"GITHUB_TOKEN": self.real_secret}
-        )
-        self.assertFalse(inj_no)
-        self.assertEqual(hdrs_no["Authorization"], "Bearer placeholder-tok")
+        with self.assertRaises(CredentialSubstitutionError) as ctx_mis:
+            ep.substitute_credential_headers(
+                {"Authorization": "Bearer placeholder-tok"}, exact_rule, host_env={"GITHUB_TOKEN": self.real_secret}
+            )
+        self.assertEqual(ctx_mis.exception.status_code, 403)
+        self.assertEqual(ctx_mis.exception.action, "DENY_CREDENTIAL_MISMATCH")
 
         sub_rule = ep.EgressRule(
             {
@@ -787,12 +810,21 @@ class TestAgentEgressProxy(unittest.TestCase):
         self.assertTrue(inj_yes)
         self.assertEqual(hdrs_yes["Authorization"], f"Bearer {self.real_secret}")
 
+        # Missing host secret raises CredentialSubstitutionError (503) in public helper too
+        with self.assertRaises(CredentialSubstitutionError) as ctx_miss:
+            ep.substitute_credential_headers(
+                {"Authorization": "placeholder-tok"}, exact_rule, host_env={}
+            )
+        self.assertEqual(ctx_miss.exception.status_code, 503)
+        self.assertEqual(ctx_miss.exception.action, "DENY_MISSING_CREDENTIAL")
+
         # Runtime defense-in-depth if placeholder is mutated empty
         exact_rule.credential["placeholder"] = ""
-        _, inj_mut = ep.substitute_credential_headers(
-            {"Authorization": "anything"}, exact_rule, host_env={"GITHUB_TOKEN": self.real_secret}
-        )
-        self.assertFalse(inj_mut)
+        with self.assertRaises(CredentialSubstitutionError) as ctx_mut:
+            ep.substitute_credential_headers(
+                {"Authorization": "anything"}, exact_rule, host_env={"GITHUB_TOKEN": self.real_secret}
+            )
+        self.assertEqual(ctx_mut.exception.status_code, 500)
 
     def test_fail_closed_policy_schema_segment_prefixes_and_deep_encoding(self) -> None:
         # Malformed policy configs must fail closed instead of silently widening access
@@ -1033,6 +1065,202 @@ class TestAgentEgressProxy(unittest.TestCase):
         with backend.pin_host("poison.example", ["1.1.1.1", "127.0.0.1"]), self.assertRaises(SSRFBlockedError):
             backend.connect_tcp("poison.example", 443)
         self.assertEqual(dialed, [])
+
+    def test_strict_policy_rejects_unknown_fields_empty_prefixes_aliases_and_dirty_origins(self) -> None:
+        # Finding A: empty path_prefixes, misspelled keys, and conflicting snake/camel aliases all fail closed
+        for bad_policy in (
+            {"allow": [{"origin": "https://api.github.com", "methods": ["GET"], "path_prefixes": []}]},
+            {"allow": [{"origin": "https://api.github.com", "methods": ["GET"], "path_prefix": ["/repos/"]}]},
+            {
+                "allow": [
+                    {
+                        "origin": "https://api.github.com",
+                        "path_prefixes": ["/repos/"],
+                        "pathPrefixes": ["/orgs/"],
+                    }
+                ]
+            },
+            {"allo": []},
+            {"guest_env": {"A": "1"}, "guestEnv": {"B": "2"}},
+            {"strip_env": ["A"], "stripEnv": ["B"]},
+            {
+                "allow": [
+                    {
+                        "origin": "https://api.github.com",
+                        "credential": {
+                            "header": "Authorization",
+                            "placeholder": "tok",
+                            "secret_env": "S",
+                            "extra_typo": True,
+                        },
+                    }
+                ]
+            },
+            {
+                "allow": [
+                    {
+                        "origin": "https://api.github.com",
+                        "credential": {
+                            "header": "Authorization",
+                            "placeholder": "tok",
+                            "secret_env": "S1",
+                            "secretEnv": "S2",
+                        },
+                    }
+                ]
+            },
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected fail-closed rejection for {bad_policy!r}"):
+                ep.EgressPolicy(bad_policy)
+
+        # Malformed IOC field types fail closed
+        bad_ioc = self.tmp / "bad_ioc_types.json"
+        bad_ioc.write_text(json.dumps({"blocked_hosts": "evil.example"}), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            ep.EgressPolicy({}, ioc_path=str(bad_ioc))
+
+        # Finding E: _parse_origin rejects userinfo, path, query, fragment, missing scheme, or bad port
+        for bad_origin in (
+            "https://user:pw@api.github.com/sensitive?x=1#frag",
+            "https://user@api.github.com",
+            "https://api.github.com/repos",
+            "https://api.github.com/",
+            "https://api.github.com?x=1",
+            "https://api.github.com#frag",
+            "api.github.com",
+            "https://api.github.com:0",
+            "https://api.github.com:99999",
+            "https://api.github.com:",
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected strict origin rejection for {bad_origin!r}"):
+                ep.EgressRule({"origin": bad_origin, "methods": ["GET"]})
+
+    def test_monotonic_deadline_defeats_slow_drip_slowloris_and_plain_http_incremental_header_cap(self) -> None:
+        # Finding B: 1-byte/40ms slow-drip client MUST be cut off at absolute client_timeout (~0.20s), not 3+s
+        with ep.AgentEgressProxy(
+            policy=self.policy,
+            host_env={"GITHUB_TOKEN": self.real_secret},
+            upstream_ca_file=str(self.cert_path),
+            client_timeout=0.20,
+        ) as fast_deadline_proxy:
+            drip_payload = (
+                f"GET http://127.0.0.1:{self.http_port}/api/slow HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.http_port}\r\n"
+                "X-Pad: " + ("a" * 60) + "\r\n\r\n"
+            ).encode("latin-1")
+            t0 = time.monotonic()
+            resp_bytes = b""
+            with socket.create_connection(("127.0.0.1", fast_deadline_proxy.port), timeout=2.0) as sock:
+                sock.settimeout(0.5)
+                try:
+                    for idx in range(len(drip_payload)):
+                        sock.sendall(drip_payload[idx : idx + 1])
+                        time.sleep(0.04)
+                except OSError:
+                    pass
+                try:
+                    resp_bytes = sock.recv(4096)
+                except OSError:
+                    pass
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.2, f"Slow-drip Slowloris was not bounded by monotonic deadline ({elapsed:.2f}s)")
+            if resp_bytes:
+                self.assertTrue(
+                    resp_bytes.decode("latin-1", errors="replace").startswith("HTTP/1.1 408"),
+                    f"Expected 408 timeout response, got {resp_bytes!r}",
+                )
+            self.assertEqual(self.upstream_hits, 0)
+
+        # Finding C: Plain HTTP rejects >64 KiB header stream INCREMENTALLY even before \r\n\r\n is ever sent
+        with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5.0) as sock:
+            sock.settimeout(2.0)
+            prefix = (
+                f"GET http://127.0.0.1:{self.http_port}/api/big HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.http_port}\r\nX-Flood: "
+            ).encode("latin-1")
+            # Intentionally NO trailing \r\n\r\n; incremental parser must still reject with 431 right after 64 KiB
+            try:
+                sock.sendall(prefix + (b"B" * (MAX_HEADER_BYTES + 2048)))
+            except OSError:
+                pass
+            resp_raw = sock.recv(4096).decode("latin-1", errors="replace")
+            self.assertTrue(resp_raw.startswith("HTTP/1.1 431"), f"Expected incremental 431, got {resp_raw!r}")
+        self.assertEqual(self.upstream_hits, 0)
+
+    def test_pre_thread_bounded_worker_pool_localhost_resolution_and_finite_cli_validation(self) -> None:
+        # Finding D: connection flood must return 503 WITHOUT spawning unbounded OS threads
+        with ep.AgentEgressProxy(
+            policy=self.policy,
+            host_env={"GITHUB_TOKEN": self.real_secret},
+            upstream_ca_file=str(self.cert_path),
+            client_timeout=0.6,
+            max_connections=2,
+        ) as flood_proxy:
+            base_threads = threading.active_count()
+            holders = []
+            try:
+                for _ in range(2):
+                    s = socket.create_connection(("127.0.0.1", flood_proxy.port), timeout=2.0)
+                    s.sendall(b"GET http://127.0.0.1/api/hold ")
+                    holders.append(s)
+                time.sleep(0.05)
+
+                got_503 = 0
+                max_threads_seen = base_threads
+                for _ in range(25):
+                    with socket.create_connection(("127.0.0.1", flood_proxy.port), timeout=2.0) as excess:
+                        excess.settimeout(1.0)
+                        try:
+                            excess.sendall(b"GET http://127.0.0.1/api/excess HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                        except OSError:
+                            pass
+                        reply = excess.recv(4096).decode("latin-1", errors="replace")
+                        if reply.startswith("HTTP/1.1 503"):
+                            got_503 += 1
+                    max_threads_seen = max(max_threads_seen, threading.active_count())
+
+                self.assertGreaterEqual(got_503, 20, f"Expected flood rejections with 503, got {got_503}/25")
+                self.assertLessEqual(
+                    max_threads_seen - base_threads,
+                    4,
+                    f"Worker threads grew unboundedly under flood: delta={max_threads_seen - base_threads}",
+                )
+            finally:
+                for s in holders:
+                    s.close()
+
+        # Finding F: localhost bind guard resolves and verifies every address is loopback
+        self.assertTrue(_is_loopback_bind_host("localhost", resolve_fn=lambda h, p: ["127.0.0.1", "::1"]))
+        self.assertFalse(_is_loopback_bind_host("localhost", resolve_fn=lambda h, p: ["127.0.0.1", "192.0.2.5"]))
+        self.assertFalse(
+            _is_loopback_bind_host("localhost", resolve_fn=lambda h, p: (_ for _ in ()).throw(OSError("no dns")))
+        )
+        with self.assertRaises(ValueError):
+            ep.AgentEgressProxy(
+                policy=self.policy,
+                host="localhost",
+                resolve_fn=lambda h, p: ["192.0.2.5"],
+            )
+
+        # Finding G: NaN, Inf, -Inf, bool rejected in both proxy API and CLI parser
+        for bad_timeout in (float("nan"), float("inf"), float("-inf"), -1.0, 0.0, True):
+            with self.assertRaises(ValueError):
+                ep.AgentEgressProxy(policy=self.policy, client_timeout=bad_timeout)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                ep.AgentEgressProxy(policy=self.policy, timeout=bad_timeout)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            ep.AgentEgressProxy(policy=self.policy, max_connections=True)  # type: ignore[arg-type]
+
+        parser = build_parser()
+        for bad_argv in (
+            ["--policy", "p.json", "--client-timeout", "nan"],
+            ["--policy", "p.json", "--client-timeout", "inf"],
+            ["--policy", "p.json", "--client-timeout", "-1"],
+            ["--policy", "p.json", "--port", "70000"],
+            ["--policy", "p.json", "--max-connections", "0"],
+        ):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(bad_argv)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import subprocess
 import sys
 import time
@@ -11,11 +12,37 @@ from typing import List, Optional
 from agent_egress_proxy.proxy import (
     DEFAULT_CLIENT_TIMEOUT,
     DEFAULT_MAX_CONNECTIONS,
+    MAX_CLIENT_TIMEOUT,
+    MAX_CONNECTIONS_CAP,
     MAX_RESPONSE_BYTES,
     AgentEgressProxy,
     EgressPolicy,
     build_sandbox_env,
 )
+
+
+def _positive_finite_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(val) or val <= 0.0 or val > MAX_CLIENT_TIMEOUT:
+        raise argparse.ArgumentTypeError(f"must be a finite number in (0, {MAX_CLIENT_TIMEOUT}]")
+    return val
+
+
+def _bounded_int(min_val: int, max_val: Optional[int] = None):
+    def _parse(raw: str) -> int:
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid integer value: {raw!r}") from exc
+        if val < min_val or (max_val is not None and val > max_val):
+            bound = f"[{min_val}, {max_val}]" if max_val is not None else f">= {min_val}"
+            raise argparse.ArgumentTypeError(f"must be an integer {bound}")
+        return val
+
+    return _parse
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -26,23 +53,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--policy", required=True, help="Path to JSON egress proxy policy file")
     parser.add_argument("--ioc-file", default=None, help="Optional JSON IOC denylist file (overrides allow rules)")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8690, help="Listen port (default: 8690; use 0 for ephemeral)")
+    parser.add_argument(
+        "--port",
+        type=_bounded_int(0, 65535),
+        default=8690,
+        help="Listen port (default: 8690; use 0 for ephemeral)",
+    )
     parser.add_argument("--audit-log", default=None, help="Optional JSONL audit log output path")
     parser.add_argument(
         "--max-response-bytes",
-        type=int,
+        type=_bounded_int(1),
         default=MAX_RESPONSE_BYTES,
         help=f"Maximum upstream response body size in bytes (default: {MAX_RESPONSE_BYTES})",
     )
     parser.add_argument(
         "--client-timeout",
-        type=float,
+        type=_positive_finite_float,
         default=DEFAULT_CLIENT_TIMEOUT,
-        help=f"Client socket read/write deadline in seconds (default: {DEFAULT_CLIENT_TIMEOUT})",
+        help=f"Absolute monotonic request deadline in seconds (default: {DEFAULT_CLIENT_TIMEOUT})",
     )
     parser.add_argument(
         "--max-connections",
-        type=int,
+        type=_bounded_int(1, MAX_CONNECTIONS_CAP),
         default=DEFAULT_MAX_CONNECTIONS,
         help=f"Maximum concurrent client connections (default: {DEFAULT_MAX_CONNECTIONS})",
     )
