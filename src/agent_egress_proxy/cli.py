@@ -15,6 +15,7 @@ from agent_egress_proxy.proxy import (
     MAX_CLIENT_TIMEOUT,
     MAX_CONNECTIONS_CAP,
     MAX_RESPONSE_BYTES,
+    MAX_RESPONSE_BYTES_CAP,
     AgentEgressProxy,
     EgressPolicy,
     build_sandbox_env,
@@ -62,9 +63,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--audit-log", default=None, help="Optional JSONL audit log output path")
     parser.add_argument(
         "--max-response-bytes",
-        type=_bounded_int(1),
+        type=_bounded_int(1, MAX_RESPONSE_BYTES_CAP),
         default=MAX_RESPONSE_BYTES,
-        help=f"Maximum upstream response body size in bytes (default: {MAX_RESPONSE_BYTES})",
+        help=(
+            f"Maximum upstream response body size in bytes "
+            f"(default: {MAX_RESPONSE_BYTES}, max: {MAX_RESPONSE_BYTES_CAP})"
+        ),
     )
     parser.add_argument(
         "--client-timeout",

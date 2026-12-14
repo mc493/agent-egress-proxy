@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-egress-proxy"
-version = "0.2.3"
+version = "0.2.4"
 description = "Default-deny HTTP/HTTPS egress proxy with host-side credential injection, anti-redirect credential protection, and SSRF hardening for sandboxed AI agents"
 readme = "README.md"
 license = { file = "LICENSE" }

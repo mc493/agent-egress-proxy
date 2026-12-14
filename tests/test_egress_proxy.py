@@ -37,6 +37,7 @@ from agent_egress_proxy.proxy import (  # noqa: E402
     MAX_BODY_BYTES,
     MAX_HEADER_BYTES,
     MAX_HEADER_COUNT,
+    MAX_RESPONSE_BYTES_CAP,
     RESERVED_SANDBOX_ENV_KEYS,
     CredentialSubstitutionError,
     SSRFBlockedError,
@@ -1258,9 +1259,111 @@ class TestAgentEgressProxy(unittest.TestCase):
             ["--policy", "p.json", "--client-timeout", "-1"],
             ["--policy", "p.json", "--port", "70000"],
             ["--policy", "p.json", "--max-connections", "0"],
+            ["--policy", "p.json", "--max-response-bytes", str(10**100)],
         ):
             with self.assertRaises(SystemExit):
                 parser.parse_args(bad_argv)
+
+    def test_v024_response_cap_numeric_localhost_bind_slow_reader_flood_and_tls_shutdown(self) -> None:
+        # 1. max_response_bytes upper cap rejects huge values like 10**100 and MAX_RESPONSE_BYTES_CAP + 1
+        for huge in (MAX_RESPONSE_BYTES_CAP + 1, 10**100):
+            with self.assertRaises(ValueError):
+                ep.AgentEgressProxy(policy=self.policy, max_response_bytes=huge)
+
+        # 2. host='localhost' resolves ONCE, binds directly to validated numeric loopback IP & verifies getsockname()
+        dns_calls = {"n": 0}
+
+        def localhost_once(host: str, port: int | None) -> list[str]:
+            dns_calls["n"] += 1
+            return ["127.0.0.1"] if dns_calls["n"] == 1 else ["192.0.2.99"]
+
+        with ep.AgentEgressProxy(
+            policy=self.policy,
+            host="localhost",
+            resolve_fn=localhost_once,
+        ) as local_proxy:
+            self.assertEqual(dns_calls["n"], 1)
+            self.assertEqual(local_proxy.host, "127.0.0.1")
+            self.assertEqual(local_proxy._server.server_address[0], "127.0.0.1")
+            self.assertTrue(ipaddress.ip_address(local_proxy._server.server_address[0]).is_loopback)
+
+        # 3. Simultaneous flood with slow-reading rejected clients keeps accept loop responsive & threads bounded
+        with ep.AgentEgressProxy(
+            policy=self.policy,
+            host_env={"GITHUB_TOKEN": self.real_secret},
+            upstream_ca_file=str(self.cert_path),
+            client_timeout=0.5,
+            max_connections=2,
+        ) as flood_proxy:
+            base_threads = threading.active_count()
+            holders = []
+            flood_socks = []
+            try:
+                for _ in range(2):
+                    s = socket.create_connection(("127.0.0.1", flood_proxy.port), timeout=2.0)
+                    s.sendall(b"GET http://127.0.0.1/api/hold ")
+                    holders.append(s)
+                time.sleep(0.05)
+
+                # Launch 20 simultaneous excess clients that NEVER call recv() (slow-reading rejected peers)
+                flood_lock = threading.Lock()
+                flood_done = threading.Barrier(20)
+
+                def _connect_no_read() -> None:
+                    flood_done.wait(timeout=3.0)
+                    try:
+                        s_ex = socket.create_connection(("127.0.0.1", flood_proxy.port), timeout=2.0)
+                        with flood_lock:
+                            flood_socks.append(s_ex)
+                    except OSError:
+                        pass
+
+                attackers = [threading.Thread(target=_connect_no_read) for _ in range(20)]
+                for t in attackers:
+                    t.start()
+                for t in attackers:
+                    t.join(timeout=3.0)
+
+                # Verify server worker threads stayed bounded (only attacker test threads exited)
+                self.assertLessEqual(threading.active_count() - base_threads, 4)
+            finally:
+                for s in holders + flood_socks:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+
+            # Accept loop recovered immediately and serves normal HTTP 200
+            with httpx.Client(proxy=flood_proxy.proxy_url, follow_redirects=False, timeout=5.0) as client:
+                r_ok = client.get(f"http://127.0.0.1:{self.http_port}/api/recovered")
+                self.assertEqual(r_ok.status_code, 200)
+
+        # 4. Clean stop() while worker is blocked mid-TLS-handshake exits quickly without hanging
+        tls_proxy = ep.AgentEgressProxy(
+            policy=self.policy,
+            host_env={"GITHUB_TOKEN": self.real_secret},
+            upstream_ca_file=str(self.cert_path),
+            client_timeout=10.0,
+        )
+        tls_proxy.start()
+        stalled_tls = socket.create_connection(("127.0.0.1", tls_proxy.port), timeout=2.0)
+        try:
+            stalled_tls.sendall(
+                f"CONNECT 127.0.0.1:{self.up_port} HTTP/1.1\r\nHost: 127.0.0.1:{self.up_port}\r\n\r\n".encode("latin-1")
+            )
+            hdr = b""
+            while b"\r\n\r\n" not in hdr:
+                chunk = stalled_tls.recv(4096)
+                if not chunk:
+                    break
+                hdr += chunk
+            self.assertIn(b"200 Connection Established", hdr)
+            # Intentionally never send TLS ClientHello; verify stop() aborts active socket cleanly in <1.5s
+            t_stop = time.monotonic()
+            tls_proxy.stop()
+            self.assertLess(time.monotonic() - t_stop, 1.5)
+        finally:
+            stalled_tls.close()
 
 
 if __name__ == "__main__":

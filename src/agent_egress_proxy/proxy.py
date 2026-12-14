@@ -62,7 +62,8 @@ MAX_HEADER_COUNT = 128
 MAX_HEADER_BYTES = 64 * 1024  # 64 KiB total inbound header block cap
 MAX_DECODE_PASSES = 10
 MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB inbound request body safety cap
-MAX_RESPONSE_BYTES = 25 * 1024 * 1024  # 25 MiB upstream response body safety cap
+MAX_RESPONSE_BYTES = 25 * 1024 * 1024  # 25 MiB default upstream response body cap
+MAX_RESPONSE_BYTES_CAP = 256 * 1024 * 1024  # 256 MiB hard ceiling on max_response_bytes
 DEFAULT_CLIENT_TIMEOUT = 15.0  # seconds absolute monotonic deadline per client request
 DEFAULT_MAX_CONNECTIONS = 64  # bounded concurrent client worker pool capacity
 MAX_CLIENT_TIMEOUT = 3600.0
@@ -275,38 +276,51 @@ def _path_matches_prefix(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(f"{prefix}/")
 
 
+def _resolve_loopback_bind_host(
+    host: str,
+    resolve_fn: Optional[Callable[[str, Optional[int]], List[str]]] = None,
+) -> Optional[str]:
+    """Resolves and validates a loopback bind address, returning a numeric loopback IP literal or ``None``."""
+    clean = host.strip("[]").strip().lower().rstrip(".")
+    if not clean or "%" in clean:
+        return None
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+        return str(ip_obj) if ip_obj.is_loopback else None
+    except ValueError:
+        pass
+    if clean != "localhost":
+        return None
+    resolver = resolve_fn or _default_resolve_host
+    try:
+        addrs = resolver(clean, None)
+    except Exception:
+        return None
+    cleaned = list(dict.fromkeys(str(a).strip() for a in addrs if str(a).strip()))
+    if not cleaned:
+        return None
+    validated: List[str] = []
+    for addr_str in cleaned:
+        if "%" in addr_str:
+            return None
+        try:
+            ip_obj = ipaddress.ip_address(addr_str)
+        except ValueError:
+            return None
+        if not ip_obj.is_loopback:
+            return None
+        validated.append(str(ip_obj))
+    ipv4s = [a for a in validated if ":" not in a]
+    ipv6s = [a for a in validated if ":" in a]
+    return (ipv4s + ipv6s)[0]
+
+
 def _is_loopback_bind_host(
     host: str,
     resolve_fn: Optional[Callable[[str, Optional[int]], List[str]]] = None,
 ) -> bool:
     """Returns True only if host is a loopback IP literal or ``localhost`` resolving solely to loopback IPs."""
-    clean = host.strip("[]").strip().lower().rstrip(".")
-    if not clean or "%" in clean:
-        return False
-    try:
-        return ipaddress.ip_address(clean).is_loopback
-    except ValueError:
-        pass
-    if clean != "localhost":
-        return False
-    resolver = resolve_fn or _default_resolve_host
-    try:
-        addrs = resolver(clean, None)
-    except Exception:
-        return False
-    cleaned = [str(a).strip() for a in addrs if str(a).strip()]
-    if not cleaned:
-        return False
-    for addr_str in cleaned:
-        if "%" in addr_str:
-            return False
-        try:
-            ip_obj = ipaddress.ip_address(addr_str)
-        except ValueError:
-            return False
-        if not ip_obj.is_loopback:
-            return False
-    return True
+    return _resolve_loopback_bind_host(host, resolve_fn=resolve_fn) is not None
 
 
 def _is_private_or_reserved_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -1352,15 +1366,21 @@ class AgentEgressProxy:
         client_timeout_val = _validate_positive_finite_float(
             "client_timeout", client_timeout, max_value=MAX_CLIENT_TIMEOUT
         )
-        max_resp_val = _validate_positive_int("max_response_bytes", max_response_bytes)
+        max_resp_val = _validate_positive_int(
+            "max_response_bytes", max_response_bytes, max_value=MAX_RESPONSE_BYTES_CAP
+        )
         max_conn_val = _validate_positive_int("max_connections", max_connections, max_value=MAX_CONNECTIONS_CAP)
-        if not allow_non_loopback and not _is_loopback_bind_host(host, resolve_fn=resolve_fn):
-            raise ValueError(
-                f"Refusing to bind unauthenticated proxy to non-loopback address {host!r}; "
-                "pass allow_non_loopback=True only behind strict firewall or mTLS isolation"
-            )
+        bind_host = host
+        if not allow_non_loopback:
+            validated_bind = _resolve_loopback_bind_host(host, resolve_fn=resolve_fn)
+            if validated_bind is None:
+                raise ValueError(
+                    f"Refusing to bind unauthenticated proxy to non-loopback address {host!r}; "
+                    "pass allow_non_loopback=True only behind strict firewall or mTLS isolation"
+                )
+            bind_host = validated_bind
         self.policy = policy
-        self.host = host
+        self.host = bind_host
         self.host_env = dict(host_env) if host_env is not None else dict(os.environ)
         self.upstream_ca_file = upstream_ca_file
         self.audit_log_path = audit_log_path
@@ -1391,7 +1411,20 @@ class AgentEgressProxy:
             trust_env=False,
         )
 
-        self._server = _BoundedHTTPServer((host, port), self._handle_client_socket, self.max_connections)
+        self._server = _BoundedHTTPServer((bind_host, port), self._handle_client_socket, self.max_connections)
+        bound_addr = str(self._server.server_address[0])
+        if not allow_non_loopback:
+            try:
+                is_loop = ipaddress.ip_address(bound_addr).is_loopback
+            except ValueError:
+                is_loop = False
+            if not is_loop:
+                self._server.server_close()
+                self._server.close_pool()
+                self._client.close()
+                shutil.rmtree(self._tmpdir, ignore_errors=True)
+                raise ValueError(f"Post-bind kernel socket address is not loopback: {bound_addr!r}")
+        self.host = bound_addr
         self.port = self._server.server_address[1]
         self._thread = threading.Thread(
             target=self._server.serve_forever,
@@ -1408,7 +1441,8 @@ class AgentEgressProxy:
 
     @property
     def proxy_url(self) -> str:
-        return f"http://{self.host}:{self.port}"
+        host_fmt = f"[{self.host}]" if ":" in self.host else self.host
+        return f"http://{host_fmt}:{self.port}"
 
     @property
     def ca_cert_path(self) -> str:
