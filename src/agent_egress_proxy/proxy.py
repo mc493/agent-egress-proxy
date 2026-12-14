@@ -1453,15 +1453,17 @@ class AgentEgressProxy:
 
     def stop(self) -> None:
         with self._stop_lock:
-            if self._stopped:
-                return
-            self._stopped = True
+            with self._sockets_lock:
+                if self._stopped:
+                    return
+                self._stopped = True
+                lingering = list(self._active_sockets)
         self._server.shutdown()
         if self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self._server.server_close()
         with self._sockets_lock:
-            lingering = list(self._active_sockets)
+            lingering.extend(s for s in self._active_sockets if s not in lingering)
         for sock in lingering:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -1475,16 +1477,20 @@ class AgentEgressProxy:
         self._client.close()
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
-    def _register_socket(self, sock: socket.socket) -> None:
+    def _register_socket(self, sock: socket.socket) -> bool:
         with self._sockets_lock:
+            if self._stopped:
+                return False
             self._active_sockets.add(sock)
+            return True
 
     def _unregister_socket(self, sock: socket.socket) -> None:
         with self._sockets_lock:
             self._active_sockets.discard(sock)
 
     def _handle_client_socket(self, sock: socket.socket) -> None:
-        self._register_socket(sock)
+        if not self._register_socket(sock):
+            return
         deadline = time.monotonic() + self.client_timeout
         write_timeout = min(self.client_timeout, 5.0)
         try:
@@ -1667,13 +1673,25 @@ class AgentEgressProxy:
         if rem <= 0.0:
             return
         try:
-            sock.settimeout(rem)
-            tls_sock = ctx.wrap_socket(sock, server_side=True)
+            tls_sock = ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
         except (ssl.SSLError, OSError):
             return
 
-        self._register_socket(tls_sock)
+        if not self._register_socket(tls_sock):
+            try:
+                tls_sock.close()
+            except OSError:
+                pass
+            return
         try:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return
+            tls_sock.settimeout(rem)
+            try:
+                tls_sock.do_handshake()
+            except (ssl.SSLError, OSError):
+                return
             self._handle_mitm_tls_stream(tls_sock, thost, tport, deadline=deadline)
         finally:
             self._unregister_socket(tls_sock)

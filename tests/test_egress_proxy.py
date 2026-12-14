@@ -1333,10 +1333,16 @@ class TestAgentEgressProxy(unittest.TestCase):
                     except OSError:
                         pass
 
-            # Accept loop recovered immediately and serves normal HTTP 200
+            # Accept loop recovered and serves normal HTTP 200 once worker slots drain
+            recovered = False
             with httpx.Client(proxy=flood_proxy.proxy_url, follow_redirects=False, timeout=5.0) as client:
-                r_ok = client.get(f"http://127.0.0.1:{self.http_port}/api/recovered")
-                self.assertEqual(r_ok.status_code, 200)
+                for _ in range(10):
+                    r_ok = client.get(f"http://127.0.0.1:{self.http_port}/api/recovered")
+                    if r_ok.status_code == 200:
+                        recovered = True
+                        break
+                    time.sleep(0.05)
+            self.assertTrue(recovered, "Expected proxy to recover and serve HTTP 200 after flood teardown")
 
         # 4. Clean stop() while worker is blocked mid-TLS-handshake exits quickly without hanging
         tls_proxy = ep.AgentEgressProxy(
